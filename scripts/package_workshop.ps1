@@ -13,6 +13,7 @@ Output layout:
             SpireAdvisorPlus.json
             server\            # Bundled local Python inference sidecar (clean .py/.ps1/.sh only)
             vocab\             # Full v0.114.0 + v0.113.1 compatibility vocab/catalog tables
+            LICENSE            # Upstream MIT notice (must ship with every distributed copy)
 
 Usage:
     powershell -ExecutionPolicy Bypass -File scripts\package_workshop.ps1
@@ -124,6 +125,12 @@ $savedModId = if (Test-Path -LiteralPath $modIdPath) { Get-Content -LiteralPath 
 if (Test-Path -LiteralPath $contentDir) { Remove-Item -LiteralPath $contentDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $contentDir | Out-Null
 Copy-Item -Path (Join-Path $distDir '*') -Destination $contentDir -Recurse -Force
+
+# MIT requires the copyright + permission notice to ship with every copy of the Software,
+# so the upstream LICENSE travels inside the Workshop payload rather than the repo root only.
+$licenseSrc = Join-Path $repoDir 'LICENSE'
+if (-not (Test-Path -LiteralPath $licenseSrc)) { throw "LICENSE missing at repo root: $licenseSrc" }
+Copy-Item -LiteralPath $licenseSrc -Destination (Join-Path $contentDir 'LICENSE') -Force
 
 # Strictly purge any transient/generated artifacts from Workshop payload
 Get-ChildItem -LiteralPath $contentDir -Recurse -Directory -Force -ErrorAction SilentlyContinue |
