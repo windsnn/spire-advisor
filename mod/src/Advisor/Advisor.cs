@@ -31,6 +31,7 @@ public sealed class AdvisorLoop : IDisposable
     private readonly ManagedServer? _server;
     private Hud _hud = null!;
     private readonly TopBarWinRate _topBarWinRate;
+    private readonly TopBarHpPopup _hpPopup;
     private SettingsPanel _settings = null!;
     private Highlighter _marks = null!;
     private bool _pendingUiRebuild;
@@ -144,6 +145,12 @@ public sealed class AdvisorLoop : IDisposable
         _settingsKey = ParseKeyOrDefault(cfg.SettingsKey, Key.F11);
         _topBarWinRate = new TopBarWinRate(cfg.ShowTopbarWinrate, cfg.ShowCombatHpLoss);
         _topBarWinRate.HpLossToggled = SetShowCombatHpLoss;
+        _hpPopup = new TopBarHpPopup(_root, _cfg.HudScale);
+        _hpPopup.HpModified = () =>
+        {
+            _lastHash = 0;
+            _nextScan = 0;
+        };
         _autoPlay.OnAutoPaused = msg =>
         {
             _autoPlayWarning = msg;
@@ -253,6 +260,8 @@ public sealed class AdvisorLoop : IDisposable
         try { _hud.Dispose(); } catch { }
         try { _marks.Dispose(); } catch { }
 
+        _hpPopup.SetScale(_cfg.HudScale);
+        _hpPopup.RefreshLanguage();
         BuildUi(hudPos, hudVisible, hudDetailed, hudCollapsed, settingsPos, wasSettingsOpen);
 
         if (AskDecision != null && LastScan != null)
@@ -296,6 +305,7 @@ public sealed class AdvisorLoop : IDisposable
     {
         try { _settings.Dispose(); } catch { }
         try { _hud.Dispose(); } catch { }
+        try { _hpPopup.Dispose(); } catch { }
         try { _marks.Dispose(); } catch { }
         try { _topBarWinRate.Dispose(); } catch { }
         try { _client.Dispose(); } catch { }
@@ -350,7 +360,13 @@ public sealed class AdvisorLoop : IDisposable
                 _topBarWinRate.SetWinRate(null);
                 _topBarWinRate.SetCombatHpLoss(null, null, null);
             }
-            _topBarWinRate.Sync(IsInSoloRun());
+            bool inSoloRun = IsInSoloRun();
+            _topBarWinRate.Sync(inSoloRun);
+            _hpPopup.Sync(inSoloRun, now);
+            if (_settings.Visible && _hpPopup.Visible)
+            {
+                _hpPopup.Hide();
+            }
             if (now >= _nextScan)
             {
                 _nextScan = now + _cfg.ScanIntervalMs;
