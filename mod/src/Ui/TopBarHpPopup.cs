@@ -19,7 +19,7 @@ namespace SpireAdvisor.Ui;
 
 /// <summary>
 /// Quick-control popover anchored directly beneath the top-bar HP display (<see cref="NTopBarHp"/>).
-/// Supports immediate HP adjustments (- / restore unmodified / +), floor rewind, and potion stashing.
+/// Supports immediate HP adjustments (- / restore unmodified / +) and potion stashing.
 /// </summary>
 public sealed class TopBarHpPopup : IDisposable
 {
@@ -31,9 +31,9 @@ public sealed class TopBarHpPopup : IDisposable
     private readonly Button _minusBtn;
     private readonly Button _resetBtn;
     private readonly Button _plusBtn;
-    private readonly Button _prevFloorBtn;
-    private readonly HBoxContainer _potionActionsRow;
+    private readonly GridContainer _potionActionsRow;
     private readonly Label _stashHeaderLabel;
+    private readonly ScrollContainer _stashScroll;
     private readonly GridContainer _stashGrid;
     private readonly Label _stashEmptyLabel;
     private readonly Label _feedbackLabel;
@@ -50,20 +50,12 @@ public sealed class TopBarHpPopup : IDisposable
     private string _lastPotionSignature = "";
     private int _lastStashRevision = -1;
     private double _feedbackUntilMs;
-    private bool _rewindConfirmPending;
-    private double _rewindConfirmUntilMs;
     private bool _escWasDown;
 
     public bool Visible => _layer.Visible;
 
     /// <summary>Raised after player HP is edited so the advisor can re-scan immediately.</summary>
     public Action? HpModified;
-
-    /// <summary>Raised when the user requests rewinding to the previous floor.</summary>
-    public Func<(bool ok, string message)>? RewindRequested;
-
-    /// <summary>Optional hook returning whether a previous floor snapshot is available and its label.</summary>
-    public Func<(bool available, string label)>? RewindAvailabilityQuery;
 
     public TopBarHpPopup(Node parent, float scale)
     {
@@ -131,18 +123,13 @@ public sealed class TopBarHpPopup : IDisposable
 
         AddSeparator(root);
 
-        // Row 2: 回到上一层
-        _prevFloorBtn = MakeActionButton(root, "", 32);
-        _prevFloorBtn.Pressed += OnPrevFloorClicked;
-
-        AddSeparator(root);
-
-        // Row 3: 暂存药水操作条
-        _potionActionsRow = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-        _potionActionsRow.AddThemeConstantOverride("separation", 6);
+        // Row 2: 暂存药水操作条（两列，满了往下加行）
+        _potionActionsRow = new GridContainer { Columns = 2, MouseFilter = Control.MouseFilterEnum.Ignore };
+        _potionActionsRow.AddThemeConstantOverride("h_separation", 6);
+        _potionActionsRow.AddThemeConstantOverride("v_separation", 6);
         root.AddChild(_potionActionsRow);
 
-        // Row 4: 药（暂存仓大框）
+        // Row 3: 药（暂存仓大框）
         PanelContainer stashBox = new PanelContainer
         {
             MouseFilter = Control.MouseFilterEnum.Stop,
@@ -164,10 +151,24 @@ public sealed class TopBarHpPopup : IDisposable
         stashBox.AddChild(stashInner);
 
         _stashHeaderLabel = MakeLabel(stashInner, "", 12, Hud.Gold);
-        _stashGrid = new GridContainer { Columns = 2, MouseFilter = Control.MouseFilterEnum.Ignore };
+        _stashScroll = new ScrollContainer
+        {
+            MouseFilter = Control.MouseFilterEnum.Stop,
+            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+            VerticalScrollMode = ScrollContainer.ScrollMode.Auto,
+            CustomMinimumSize = new Vector2(222, 0),
+        };
+        stashInner.AddChild(_stashScroll);
+
+        _stashGrid = new GridContainer
+        {
+            Columns = 2,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+        };
         _stashGrid.AddThemeConstantOverride("h_separation", 6);
         _stashGrid.AddThemeConstantOverride("v_separation", 6);
-        stashInner.AddChild(_stashGrid);
+        _stashScroll.AddChild(_stashGrid);
 
         _stashEmptyLabel = MakeLabel(stashInner, "", 12, Hud.Muted);
         _stashEmptyLabel.HorizontalAlignment = HorizontalAlignment.Center;
@@ -270,7 +271,6 @@ public sealed class TopBarHpPopup : IDisposable
         {
             return;
         }
-        _rewindConfirmPending = false;
         try { NHoverTipSet.Clear(); } catch { }
         RefreshDynamicContent();
         _layer.Visible = true;
@@ -453,41 +453,6 @@ public sealed class TopBarHpPopup : IDisposable
         }
     }
 
-    private void OnPrevFloorClicked()
-    {
-        if (RewindRequested == null)
-        {
-            ShowFeedback(Labels.Chinese ? "楼层回退未就绪" : "Floor rewind unavailable", isWarn: true);
-            return;
-        }
-        bool zh = Labels.Chinese;
-        double nowTicks = Time.GetTicksMsec();
-        if (!_rewindConfirmPending || nowTicks > _rewindConfirmUntilMs)
-        {
-            _rewindConfirmPending = true;
-            _rewindConfirmUntilMs = nowTicks + 2500.0;
-            if (RewindAvailabilityQuery != null)
-            {
-                (bool avail, string label) = RewindAvailabilityQuery();
-                if (!avail)
-                {
-                    _rewindConfirmPending = false;
-                    return;
-                }
-                _prevFloorBtn.Text = zh ? $"确认：{label}？" : $"Confirm: {label}?";
-                _prevFloorBtn.AddThemeColorOverride("font_color", Hud.Gold);
-            }
-            return;
-        }
-
-        _rewindConfirmPending = false;
-        (bool ok, string msg) = RewindRequested();
-        if (!ok && !string.IsNullOrEmpty(msg))
-        {
-            ShowFeedback(msg, isWarn: true);
-        }
-    }
-
     private void ShowFeedback(string text, bool isWarn)
     {
         _feedbackLabel.Text = text;
@@ -504,12 +469,6 @@ public sealed class TopBarHpPopup : IDisposable
         {
             _feedbackLabel.Visible = false;
             _panel.ResetSize();
-        }
-        if (_rewindConfirmPending && Time.GetTicksMsec() > _rewindConfirmUntilMs)
-        {
-            _rewindConfirmPending = false;
-            RefreshDynamicContent();
-            return;
         }
         Creature? creature = GetPlayerCreature();
         if (creature == null)
@@ -558,22 +517,6 @@ public sealed class TopBarHpPopup : IDisposable
             _plusBtn.Disabled = true;
         }
 
-        if (RewindAvailabilityQuery != null)
-        {
-            (bool avail, string label) = RewindAvailabilityQuery();
-            if (!_rewindConfirmPending)
-            {
-                _prevFloorBtn.Text = label;
-                _prevFloorBtn.AddThemeColorOverride("font_color", avail ? Hud.Cream : Hud.Muted);
-            }
-            _prevFloorBtn.Disabled = !avail;
-        }
-        else
-        {
-            _prevFloorBtn.Text = zh ? "回到上一层" : "Return to Previous Floor";
-            _prevFloorBtn.Disabled = false;
-        }
-
         RebuildPotionControls();
         _panel.ResetSize();
         UpdateAnchorPosition();
@@ -595,6 +538,9 @@ public sealed class TopBarHpPopup : IDisposable
             child.QueueFree();
         }
 
+        // Row 2: two columns, extra buttons wrap onto new rows instead of stretching the popover wider.
+        _potionActionsRow.Columns = 2;
+
         // Row 3: Quick stash buttons for occupied potion slots + "Stash All"
         int occupiedCount = 0;
         if (player != null)
@@ -610,7 +556,7 @@ public sealed class TopBarHpPopup : IDisposable
                 occupiedCount++;
                 int slotIdx = i;
                 string title = potion.Title.GetFormattedText();
-                Button slotBtn = MakePotionSlotButton(_potionActionsRow, potion.Image, ShortLabel(title, 6), 30);
+                Button slotBtn = MakePotionSlotButton(_potionActionsRow, potion.Image, ShortLabel(title, 5), 30);
                 slotBtn.TooltipText = zh ? $"点击暂存 [{title}]" : $"Click to stash [{title}]";
                 slotBtn.Pressed += () =>
                 {
@@ -650,6 +596,7 @@ public sealed class TopBarHpPopup : IDisposable
 
         if (occupiedCount == 0)
         {
+            _potionActionsRow.Columns = 1;
             Button emptyHint = MakeActionButton(_potionActionsRow, zh ? "当前无药水可暂存" : "No potions to stash", 30);
             emptyHint.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
             emptyHint.Disabled = true;
@@ -669,7 +616,7 @@ public sealed class TopBarHpPopup : IDisposable
             PotionStash.StashedPotionItem item = stashed[i];
             PotionStash.TryResolvePreview(item, out PotionModel? model);
             string title = model != null ? model.Title.GetFormattedText() : (zh ? "未知药水" : "Potion");
-            Button itemBtn = MakePotionSlotButton(_stashGrid, model?.Image, ShortLabel(title, 7), 32);
+            Button itemBtn = MakePotionSlotButton(_stashGrid, model?.Image, ShortLabel(title, 5), 32);
             itemBtn.TooltipText = zh ? $"{title}\n点击取回药水栏" : $"{title}\nClick to retrieve";
             itemBtn.Pressed += () =>
             {
@@ -685,6 +632,30 @@ public sealed class TopBarHpPopup : IDisposable
                 }
             };
         }
+
+        UpdateStashScrollHeight((stashed.Count + 1) / 2);
+    }
+
+    /// <summary>
+    /// The stash grid is always two columns and grows downward. Its height is capped against the viewport so a large
+    /// stash scrolls inside the popover instead of pushing rows past the bottom of the screen.
+    /// </summary>
+    private void UpdateStashScrollHeight(int rows)
+    {
+        const float rowHeight = 32f;
+        const float rowGap = 6f;
+        if (rows <= 0)
+        {
+            _stashScroll.CustomMinimumSize = new Vector2(222, 0);
+            return;
+        }
+        float content = rows * rowHeight + (rows - 1) * rowGap;
+        float viewportHeight = 0f;
+        try { viewportHeight = _parent.GetViewport()?.GetVisibleRect().Size.Y ?? 0f; } catch { }
+        float limit = viewportHeight > 0f
+            ? Math.Max(rowHeight, viewportHeight / _scale * 0.5f - 150f)
+            : content;
+        _stashScroll.CustomMinimumSize = new Vector2(222, Math.Min(content, limit));
     }
 
     private static string ShortLabel(string text, int maxChars)
@@ -776,7 +747,13 @@ public sealed class TopBarHpPopup : IDisposable
             panelSize = new Vector2(260f * _scale, 280f * _scale);
         }
         float x = Math.Clamp(hpRect.Position.X, 8f, Math.Max(8f, vpSize.X - panelSize.X - 8f));
-        float y = Math.Clamp(hpRect.End.Y + 6f * _scale, 8f, Math.Max(8f, vpSize.Y - panelSize.Y - 8f));
+        float y = hpRect.End.Y + 6f * _scale;
+        if (y + panelSize.Y > vpSize.Y - 8f)
+        {
+            // Not enough room below the HP label: flip above it, and only as a last resort pin to the top edge.
+            float aboveY = hpRect.Position.Y - 6f * _scale - panelSize.Y;
+            y = aboveY >= 8f ? aboveY : Math.Max(8f, vpSize.Y - panelSize.Y - 8f);
+        }
         _panel.Position = new Vector2(x, y);
     }
 
