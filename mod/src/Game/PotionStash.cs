@@ -1,22 +1,28 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
-using System.Text.Json;
 using System.Text.Json.Serialization;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Potions;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
 using SpireAdvisor.Decisions;
 
 namespace SpireAdvisor.Game;
 
 /// <summary>
-/// Temporary potion stash attached to the current solo run and synchronized with
-/// <see cref="FloorHistory"/> snapshots so rewinding a floor also restores its stash state.
-/// Moves potions into and out of <see cref="Player"/> slots via <see cref="Player.RemoveUsedPotionInternal"/>
-/// and <see cref="Player.AddPotionInternal"/> without triggering discard relic hooks or history pollution.
+/// Temporary potion stash: move potions out of <see cref="Player"/> slots and back, nothing else.
+/// <para>
+/// The stash is memory-only (never written to disk) and it survives floor changes, but it is part of the run's state in
+/// the sense that matters: reloading a save (SL) rolls it back to what it was when the current room was entered.
+/// Without that rollback a stashed potion would come back twice - the belt is restored from the save while the stash
+/// would still hold the copy - which is the "free potion" bug this class exists to avoid.
+/// </para>
+/// <para>
+/// Moves potions via <see cref="Player.RemoveUsedPotionInternal"/> and <see cref="Player.AddPotionInternal"/>
+/// without triggering discard relic hooks or history pollution.
+/// </para>
 /// </summary>
 public static class PotionStash
 {
@@ -26,78 +32,139 @@ public static class PotionStash
         [JsonPropertyName("entry")] public string EntryName { get; set; } = "";
     }
 
-    private sealed class PersistedStash
-    {
-        [JsonPropertyName("start_time")] public long StartTime { get; set; }
-        [JsonPropertyName("items")] public List<StashedPotionItem> Items { get; set; } = new();
-    }
+    private const int MaxCheckpoints = 256;
 
     private static readonly object LockObj = new();
     private static readonly List<StashedPotionItem> Items = new();
-    private static long _activeRunStartTime;
-    private static bool _loadedFromDisk;
+
+    // Stash contents captured the first time each map position was entered in this run. A save is written when a room is
+    // entered, so the checkpoint for a position is exactly the stash state that save represents.
+    private static readonly Dictionary<long, List<StashedPotionItem>> Checkpoints = new();
+    private static readonly List<long> CheckpointOrder = new();
+
+    private static RunState? _activeRun;
+    private static ulong _activeSeed;
+    private static long _activeKey = long.MinValue;
 
     public static int Revision { get; private set; }
 
-    public static void BindRunStartTime(long startTime)
+    /// <summary>
+    /// Called once per scan frame. Detects a save/load (SL) - which restores into a fresh <see cref="RunState"/> - and
+    /// rolls the stash back to the checkpoint of the position being re-entered.
+    /// </summary>
+    public static void SyncRun(RunState? run)
     {
-        if (startTime <= 0)
+        lock (LockObj)
+        {
+            SyncRunUnlocked(run);
+        }
+    }
+
+    private static void SyncRunUnlocked(RunState? run)
+    {
+        if (run == null)
+        {
+            if (_activeRun != null || Items.Count > 0 || Checkpoints.Count > 0)
+            {
+                Items.Clear();
+                Checkpoints.Clear();
+                CheckpointOrder.Clear();
+                _activeRun = null;
+                _activeSeed = 0;
+                _activeKey = long.MinValue;
+                Revision++;
+            }
+            return;
+        }
+
+        ulong seed;
+        try
+        {
+            seed = run.Rng.Seed;
+        }
+        catch
         {
             return;
         }
-        lock (LockObj)
+
+        long key;
+        try
         {
-            EnsureLoadedFromDiskUnlocked();
-            if (_activeRunStartTime != startTime)
+            int act = run.CurrentActIndex;
+            int visited = run.VisitedMapCoords?.Count ?? 0;
+            key = ((long)act << 32) | (uint)visited;
+        }
+        catch
+        {
+            return;
+        }
+
+        if (_activeRun == null || seed != _activeSeed)
+        {
+            Items.Clear();
+            Checkpoints.Clear();
+            CheckpointOrder.Clear();
+            _activeSeed = seed;
+            _activeRun = run;
+            _activeKey = long.MinValue;
+            Revision++;
+            CheckpointAt(key);
+            _activeKey = key;
+            return;
+        }
+
+        // The game restores a save into a brand-new RunState instance. That is the moment to undo whatever the player did
+        // to the stash since that save was written.
+        bool reloaded = !ReferenceEquals(run, _activeRun);
+        _activeRun = run;
+
+        if (reloaded)
+        {
+            int before = Items.Count;
+            Items.Clear();
+            if (Checkpoints.TryGetValue(key, out List<StashedPotionItem>? checkpoint))
             {
-                _activeRunStartTime = startTime;
-                Items.Clear();
-                Revision++;
-                SaveToDiskUnlocked();
+                Items.AddRange(checkpoint.Select(Clone));
             }
+            _activeKey = key;
+            Revision++;
+            if (before != Items.Count)
+            {
+                Log.Info($"[PotionStash] reload: stash rolled back to {Items.Count} item(s) for the room being re-entered");
+            }
+            return;
+        }
+
+        if (key != _activeKey)
+        {
+            _activeKey = key;
+            CheckpointAt(key);
         }
     }
+
+    private static void CheckpointAt(long key)
+    {
+        if (Checkpoints.ContainsKey(key))
+        {
+            return;
+        }
+        Checkpoints[key] = Items.Select(Clone).ToList();
+        CheckpointOrder.Add(key);
+        while (CheckpointOrder.Count > MaxCheckpoints)
+        {
+            Checkpoints.Remove(CheckpointOrder[0]);
+            CheckpointOrder.RemoveAt(0);
+        }
+    }
+
+    private static StashedPotionItem Clone(StashedPotionItem x)
+        => new() { Category = x.Category, EntryName = x.EntryName };
 
     public static IReadOnlyList<StashedPotionItem> GetItems()
     {
         lock (LockObj)
         {
-            EnsureLoadedFromDiskUnlocked();
-            return Items.Select(x => new StashedPotionItem { Category = x.Category, EntryName = x.EntryName }).ToList();
-        }
-    }
-
-    public static string ExportJson()
-    {
-        lock (LockObj)
-        {
-            EnsureLoadedFromDiskUnlocked();
-            return JsonSerializer.Serialize(Items);
-        }
-    }
-
-    public static void ImportJson(string json)
-    {
-        lock (LockObj)
-        {
-            Items.Clear();
-            if (!string.IsNullOrWhiteSpace(json))
-            {
-                try
-                {
-                    List<StashedPotionItem>? parsed = JsonSerializer.Deserialize<List<StashedPotionItem>>(json);
-                    if (parsed != null)
-                    {
-                        Items.AddRange(parsed.Where(p => !string.IsNullOrEmpty(p.Category) && !string.IsNullOrEmpty(p.EntryName)));
-                    }
-                }
-                catch (Exception e)
-                {
-                    Log.Warn($"PotionStash.ImportJson failed: {e.Message}");
-                }
-            }
-            Revision++;
-            SaveToDiskUnlocked();
+            return Items.Select(Clone).ToList();
         }
     }
 
@@ -152,10 +219,8 @@ public static class PotionStash
 
             lock (LockObj)
             {
-                EnsureLoadedFromDiskUnlocked();
                 Items.Add(new StashedPotionItem { Category = id.Category, EntryName = id.Entry });
                 Revision++;
-                SaveToDiskUnlocked();
             }
 
             return (true, zh ? $"已暂存 {title}" : $"Stashed {title}");
@@ -209,7 +274,6 @@ public static class PotionStash
         StashedPotionItem? target;
         lock (LockObj)
         {
-            EnsureLoadedFromDiskUnlocked();
             if (stashIndex < 0 || stashIndex >= Items.Count)
             {
                 return (false, zh ? "暂存项不存在" : "Stashed item missing");
@@ -238,7 +302,6 @@ public static class PotionStash
                 {
                     Items.RemoveAt(stashIndex);
                     Revision++;
-                    SaveToDiskUnlocked();
                 }
             }
 
@@ -263,66 +326,5 @@ public static class PotionStash
             }
         }
         return -1;
-    }
-
-    private static string StashFilePath()
-    {
-        if (string.IsNullOrEmpty(Entry.DataDir))
-        {
-            return "";
-        }
-        return Path.Combine(Entry.DataDir, "potion_stash.json");
-    }
-
-    private static void EnsureLoadedFromDiskUnlocked()
-    {
-        if (_loadedFromDisk)
-        {
-            return;
-        }
-        _loadedFromDisk = true;
-        try
-        {
-            string path = StashFilePath();
-            if (string.IsNullOrEmpty(path) || !File.Exists(path))
-            {
-                return;
-            }
-            string raw = File.ReadAllText(path);
-            PersistedStash? data = JsonSerializer.Deserialize<PersistedStash>(raw);
-            if (data != null && data.Items != null)
-            {
-                _activeRunStartTime = data.StartTime;
-                Items.Clear();
-                Items.AddRange(data.Items.Where(p => !string.IsNullOrEmpty(p.Category) && !string.IsNullOrEmpty(p.EntryName)));
-            }
-        }
-        catch (Exception e)
-        {
-            Log.Warn($"PotionStash load failed: {e.Message}");
-        }
-    }
-
-    private static void SaveToDiskUnlocked()
-    {
-        try
-        {
-            string path = StashFilePath();
-            if (string.IsNullOrEmpty(path))
-            {
-                return;
-            }
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            PersistedStash data = new PersistedStash
-            {
-                StartTime = _activeRunStartTime,
-                Items = Items.ToList(),
-            };
-            File.WriteAllText(path, JsonSerializer.Serialize(data));
-        }
-        catch (Exception e)
-        {
-            Log.Warn($"PotionStash save failed: {e.Message}");
-        }
     }
 }
