@@ -1,6 +1,6 @@
 ﻿<#
-Package a clean, self-contained QQ-group player release ZIP of SpireAdvisor (non-broadcast edition)
-at dist\SpireAdvisor-v<Version>-STS2-v0.115.0.zip.
+Package a clean, self-contained QQ-group player release ZIP of SpireAdvisorPlus (non-broadcast edition)
+at dist\SpireAdvisorPlus-v<Version>-STS2-v0.115.0.zip.
 
 By default, produces a slim weight-free archive (no *.pt files bundled; leaves a clear placeholder
 in models\ instructing players to drop downloaded .pt weights there). Pass -IncludeModels to bundle
@@ -32,13 +32,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $buildScript = Join-Path $PSScriptRoot 'build_mod.ps1'
-$manifest = Get-Content -LiteralPath (Join-Path $repoDir 'mod\SpireAdvisor.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$manifest = Get-Content -LiteralPath (Join-Path $repoDir 'mod\SpireAdvisorPlus.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $ver = $manifest.version
 $gameVer = "v$($manifest.min_game_version)"
-$pkgName = "SpireAdvisor-v$ver-STS2-$gameVer"
+$pkgName = "SpireAdvisorPlus-v$ver-STS2-$gameVer"
 
 $distRoot = Join-Path $repoDir 'dist'
-$modDist = Join-Path $distRoot 'SpireAdvisor'
+$modDist = Join-Path $distRoot 'SpireAdvisorPlus'
 $stageRoot = Join-Path $distRoot "_stage_$pkgName"
 $pkgDir = Join-Path $stageRoot $pkgName
 $zipPath = Join-Path $distRoot "$pkgName.zip"
@@ -49,8 +49,8 @@ if (-not $NoBuild) {
 }
 
 $requiredBundledFiles = @(
-    'SpireAdvisor.dll',
-    'SpireAdvisor.json',
+    'SpireAdvisorPlus.dll',
+    'SpireAdvisorPlus.json',
     'vocab\vocab.json',
     'vocab\catalog.json',
     'vocab\removal-ratings.json',
@@ -108,14 +108,14 @@ if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Re
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 
 New-Item -ItemType Directory -Force -Path `
-    (Join-Path $pkgDir 'mod\SpireAdvisor\vocab'), `
+    (Join-Path $pkgDir 'mod\SpireAdvisorPlus\vocab'), `
     (Join-Path $pkgDir 'server\spire'), `
     (Join-Path $pkgDir 'vocab'), `
     (Join-Path $pkgDir 'vocab\v01131'), `
     (Join-Path $pkgDir 'models') | Out-Null
 
-# 1. Mod payload (ready to copy directly into <GameDir>\mods\SpireAdvisor\ — includes bundled server/ & full vocab/ for auto-start!)
-Copy-Item -Path (Join-Path $modDist '*') -Destination (Join-Path $pkgDir 'mod\SpireAdvisor') -Recurse -Force
+# 1. Mod payload (ready to copy directly into <GameDir>\mods\SpireAdvisorPlus\ — includes bundled server/ & full vocab/ for auto-start!)
+Copy-Item -Path (Join-Path $modDist '*') -Destination (Join-Path $pkgDir 'mod\SpireAdvisorPlus') -Recurse -Force
 
 # 2. Lean non-broadcast Python inference server (strictly clean source files, zero __pycache__/logs)
 $serverSrc = Join-Path $repoDir 'server'
@@ -148,7 +148,7 @@ $crlf = "`r`n"
 $modelsPlaceholder = @(
     '请将下载好的模型权重文件（.pt）直接放入本目录（models\）或游戏内 HUD「打开模型目录」指向的目录即可自动识别：',
     '',
-    '  - 本版本（v1.9.0，适配游戏 v0.115.0）保持全部现有 SpireNet 权重 100% 兼容（词表与模型 ID 无破坏性变更），完整支持 Calc6r6（reset_flags=268434203，34 张表）、全 6 角色 1207 专精控制（v2.2 / Calc6r4 / 134216475）与恐惧模式（Dread）权重：',
+    '  - 本版本（v1.9.1，适配游戏 v0.115.0）保持全部现有 SpireNet 权重 100% 兼容（词表与模型 ID 无破坏性变更），完整支持 Calc6r6（reset_flags=268434203，34 张表）、全 6 角色 1207 专精控制（v2.2 / Calc6r4 / 134216475）与恐惧模式（Dread）权重：',
     '      六角色推荐 EMA 权重（v2.2）：DEFECT-s48d12-h15-v104813-ema.pt / SILENT-s59r4-h18-v244774-ema.pt /',
     '      REGENT-s58r4-h15-v64618-ema.pt / NECROBINDER-s50r4-h12-v107696-ema.pt / IRONCLAD-s49r4-h18-v97070-ema.pt / FOOL-s44fr4-h15-v255133-ema.pt',
     '      同时支持最新 Calc6r6 及恐惧模式（Dread）权重，标准/恐惧自动双向热切换',
@@ -211,7 +211,7 @@ $batAuto = @(
     'popd',
     'if not "%EXIT_CODE%"=="0" (',
     '    echo.',
-    '    echo [SpireAdvisor] Server exited with code %EXIT_CODE%. Please review the messages above.',
+    '    echo [SpireAdvisorPlus] Server exited with code %EXIT_CODE%. Please review the messages above.',
     '    pause',
     ')',
     'endlocal & exit /b %EXIT_CODE%'
@@ -241,7 +241,7 @@ $lines
 
 $guide = @"
 ====================================================================
-  SpireAdvisor v$ver — 《杀戮尖塔2》($gameVer) 玩家版 AI 顾问与自动爬塔
+  SpireAdvisorPlus v$ver — 《杀戮尖塔2》($gameVer) 玩家版 AI 顾问与自动爬塔
 ====================================================================
 
 本压缩包为【非直播纯净玩家精简版】，不含任何 OBS / 直播导播台组件。
@@ -257,12 +257,12 @@ $modelsSection
 --------------------------------------------------------------------
 方式 A（推荐：全自动随游戏启停，无需手动开黑框）：
   1) 将本包内的整个文件夹：
-         mod\SpireAdvisor
+         mod\SpireAdvisorPlus
      复制到《杀戮尖塔2》游戏目录下的 mods\ 文件夹中，最终路径形如：
-         <你的Steam库>\steamapps\common\Slay the Spire 2\mods\SpireAdvisor\SpireAdvisor.dll
-  2) 启动游戏，在【设置 → Mods】中勾选启用 SpireAdvisor（首次启用按游戏提示重启一次）。
+         <你的Steam库>\steamapps\common\Slay the Spire 2\mods\SpireAdvisorPlus\SpireAdvisorPlus.dll
+  2) 启动游戏，在【设置 → Mods】中勾选启用 SpireAdvisorPlus（首次启用按游戏提示重启一次）。
   3) 在游戏右上角 HUD 面板点击【📂 打开模型目录】（默认位于 %LOCALAPPDATA%\SpireAdvisor\models\），
-     将下载好的 .pt 权重文件直接放进去（也可放到 <游戏目录>\mods\SpireAdvisor\models\）。
+     将下载好的 .pt 权重文件直接放进去（也可放到 <游戏目录>\mods\SpireAdvisorPlus\models\）。
      放好后无需重启游戏，Mod 会在几秒内自动检测到模型并在后台启动推理服务，关游戏自动退出零残留！
 
 方式 B（可选：手动启动本地推理服务窗口）：
@@ -323,7 +323,7 @@ $modelsSection
   - 稳定性与核心 Bug 修复：
       * 修复 Windows 托管服务子进程继承游戏存档句柄导致的 progress.save / current_run.save 存档锁故障（采用 Win32 PROC_THREAD_ATTRIBUTE_HANDLE_LIST 精准白名单隔离并剥离 SENTRY_GODOT_LIB_PATH）。
       * 修复自动爬塔打开商店后在 0.4s 遗物闪烁动画期间触发购买引发的 NMerchantCard.DoRelicFlash 空指针崩溃（Harmony 异步等待 + 商店打开最小延迟保护 600ms）。
-      * 修复 47800 端口被其他软件占用时误判为推理服务的假连接问题（改用协议 hello 握手探测，遇到非 SpireAdvisor 占用时自动回退可用空闲端口）。
+      * 修复 47800 端口被其他软件占用时误判为推理服务的假连接问题（改用协议 hello 握手探测，遇到非 SpireAdvisorPlus 占用时自动回退可用空闲端口）。
       * 修复首次安装 torch/numpy 依赖自检吞错导致的 1+ 小时循环重装问题（支持 Microsoft Store Python / pymanager 识别，捕获真实 import torch 报错，识别 VC++/DLL/虚拟内存错误立即熔断并给出清晰指引）。
       * 修复孤注一掷（TheGambitPower）防斩杀悬崖计算盲区、补齐 UXGuard 对多莉之镜禁复制诅咒 / 提琴×赌博筹码防空弃 / 熔岩灯与飞翼吊坠遗物顺序 / 异质菌与星尘免毒杀等护航规则，修复 Apple Silicon MPS int64 scatter_reduce 兼容问题。
   - 界面与易用性升级：
@@ -352,7 +352,7 @@ $modelsSection
       listening on tcp://127.0.0.1:47800。
 
   Q2: 配置文件和日志在哪里？
-  A2: 本地安装时配置保存在 <游戏目录>\mods\SpireAdvisor\SpireAdvisor.config.json，
+  A2: 本地安装时配置保存在 <游戏目录>\mods\SpireAdvisorPlus\SpireAdvisor.config.json，
       Steam 创意工坊安装时保存在 %LOCALAPPDATA%\SpireAdvisor\SpireAdvisor.config.json；
       日志保存在 %LOCALAPPDATA%\SpireAdvisor\advisor.log（引导日志为 server_bootstrap.log）。
 
@@ -375,9 +375,9 @@ Get-ChildItem -LiteralPath $pkgDir -Recurse -File -Force -ErrorAction SilentlyCo
     } |
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
 
-# Validate all critical bundled files in both mod\SpireAdvisor\ and top-level server\/vocab\
+# Validate all critical bundled files in both mod\SpireAdvisorPlus\ and top-level server\/vocab\
 foreach ($relReq in $requiredBundledFiles) {
-    $inMod = Join-Path $pkgDir ("mod\SpireAdvisor\" + $relReq)
+    $inMod = Join-Path $pkgDir ("mod\SpireAdvisorPlus\" + $relReq)
     if (-not (Test-Path -LiteralPath $inMod)) {
         throw "Staged release ZIP mod payload missing required file: $inMod"
     }

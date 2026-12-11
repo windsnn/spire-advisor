@@ -172,7 +172,7 @@ public sealed class SettingsPanel : IDisposable
         head.AddThemeConstantOverride("separation", (int)(8 * _scale));
         root.AddChild(head);
 
-        MakeLabel(head, zh ? $"⚙ SpireAdvisor v{Entry.Version} · 设置" : $"⚙ SpireAdvisor v{Entry.Version} · Settings", 17, accent, bold: true);
+        MakeLabel(head, zh ? $"⚙ SpireAdvisor+ v{Entry.Version} · 设置" : $"⚙ SpireAdvisor+ v{Entry.Version} · Settings", 17, accent, bold: true);
         if (Entry.IsBetaVersion)
         {
             head.AddChild(Hud.CreateBetaBadge(_scale));

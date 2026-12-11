@@ -1,12 +1,12 @@
 #!/bin/sh
-# Install SpireAdvisor mod into Slay the Spire 2 on macOS (manual local install).
-# Only creates/replaces <SlayTheSpire2.app>/Contents/MacOS/mods/SpireAdvisor,
+# Install SpireAdvisorPlus mod into Slay the Spire 2 on macOS (manual local install).
+# Only creates/replaces <SlayTheSpire2.app>/Contents/MacOS/mods/SpireAdvisorPlus,
 # preserving any existing SpireAdvisor.config.json and models/ directory, and never touching other mods.
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-SRC_MOD="$REPO_DIR/dist/SpireAdvisor"
+SRC_MOD="$REPO_DIR/dist/SpireAdvisorPlus"
 GAME_VERSION="v0.115.0"
 DEFAULT_APP="$HOME/Library/Application Support/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.app"
 APP_PATH="${STS2_APP:-$DEFAULT_APP}"
@@ -29,7 +29,7 @@ while [ $# -gt 0 ]; do
 done
 
 # Validate staged build output BEFORE touching or deleting the target mod directory.
-if [ ! -d "$SRC_MOD" ] || [ ! -f "$SRC_MOD/SpireAdvisor.dll" ] || [ ! -f "$SRC_MOD/SpireAdvisor.json" ]; then
+if [ ! -d "$SRC_MOD" ] || [ ! -f "$SRC_MOD/SpireAdvisorPlus.dll" ] || [ ! -f "$SRC_MOD/SpireAdvisorPlus.json" ]; then
     echo "Error: mod build output missing at $SRC_MOD (run scripts/build_mod.ps1 or dotnet build first)" >&2
     exit 1
 fi
@@ -51,7 +51,7 @@ if ! grep -Eq '"version"[[:space:]]*:[[:space:]]*"v0\.115\.0"' "$RELEASE_INFO"; 
 fi
 
 MODS_DIR="$APP_PATH/Contents/MacOS/mods"
-TARGET_DIR="$MODS_DIR/SpireAdvisor"
+TARGET_DIR="$MODS_DIR/SpireAdvisorPlus"
 CFG_PATH="$TARGET_DIR/SpireAdvisor.config.json"
 MODELS_PATH="$TARGET_DIR/models"
 
@@ -76,7 +76,7 @@ fi
 
 mkdir -p -- "$MODS_DIR"
 if [ -d "$MODELS_PATH" ]; then
-    MODELS_BACKUP="$MODS_DIR/.SpireAdvisor_models_backup_$$"
+    MODELS_BACKUP="$MODS_DIR/.SpireAdvisorPlus_models_backup_$$"
     rm -rf -- "$MODELS_BACKUP"
     mv -- "$MODELS_PATH" "$MODELS_BACKUP"
 fi
@@ -97,4 +97,4 @@ if [ -n "$SAVED_CFG" ] && [ -f "$SAVED_CFG" ]; then
     echo "Preserved existing $CFG_PATH"
 fi
 
-echo "Installed SpireAdvisor ($GAME_VERSION) into: $TARGET_DIR"
+echo "Installed SpireAdvisorPlus ($GAME_VERSION) into: $TARGET_DIR"

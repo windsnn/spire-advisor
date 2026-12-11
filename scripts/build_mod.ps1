@@ -1,15 +1,15 @@
 <#
-Build SpireAdvisor C# mod into dist\SpireAdvisor\.
+Build SpireAdvisorPlus C# mod into dist\SpireAdvisorPlus\.
 NEVER modifies any Slay the Spire 2 installation unless the explicit -Install or -Uninstall switch is passed.
 
 Usage:
-    # Build & package only -> dist\SpireAdvisor\
+    # Build & package only -> dist\SpireAdvisorPlus\
     powershell -ExecutionPolicy Bypass -File scripts\build_mod.ps1
 
     # Explicitly install into Steam Slay the Spire 2 (or pass -GameDir "<path>")
     powershell -ExecutionPolicy Bypass -File scripts\build_mod.ps1 -Install
 
-    # Explicitly uninstall (<game>\mods\SpireAdvisor only)
+    # Explicitly uninstall (<game>\mods\SpireAdvisorPlus only)
     powershell -ExecutionPolicy Bypass -File scripts\build_mod.ps1 -Uninstall
 #>
 param(
@@ -22,10 +22,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$proj = Join-Path $repoDir 'mod\SpireAdvisor.csproj'
-$dist = Join-Path $repoDir 'dist\SpireAdvisor'
+$proj = Join-Path $repoDir 'mod\SpireAdvisorPlus.csproj'
+$dist = Join-Path $repoDir 'dist\SpireAdvisorPlus'
 $vocabDir = Join-Path $repoDir 'vocab'
-$manifest = Join-Path $repoDir 'mod\SpireAdvisor.json'
+$manifest = Join-Path $repoDir 'mod\SpireAdvisorPlus.json'
 $GameVersion = 'v0.115.0'
 
 function Find-SteamGame {
@@ -66,7 +66,7 @@ if (-not $NoBuild -and -not $Uninstall) {
         (Join-Path $dist 'vocab'), `
         (Join-Path $dist 'vocab\v01131'), `
         (Join-Path $dist 'server\spire') | Out-Null
-    Copy-Item -LiteralPath (Join-Path $repoDir 'mod\bin\Release\net9.0\SpireAdvisor.dll') -Destination $dist
+    Copy-Item -LiteralPath (Join-Path $repoDir 'mod\bin\Release\net9.0\SpireAdvisorPlus.dll') -Destination $dist
     Copy-Item -LiteralPath $manifest -Destination $dist
 
     # Bundle full v0.115.0/v0.114.0 + v0.113.1 vocab/catalog/removal/localization tables
@@ -102,7 +102,7 @@ if (-not $GameDir) { $GameDir = Find-SteamGame }
 if (-not (Test-Path -LiteralPath (Join-Path $GameDir 'SlayTheSpire2.exe'))) {
     throw "Not a Slay the Spire 2 directory (SlayTheSpire2.exe missing): $GameDir"
 }
-$modDir = Join-Path $GameDir 'mods\SpireAdvisor'
+$modDir = Join-Path $GameDir 'mods\SpireAdvisorPlus'
 
 if ($Uninstall) {
     if (Test-Path -LiteralPath $modDir) {
@@ -122,8 +122,8 @@ if ($ri.version -ne $GameVersion) {
 # Validate staged build output exists BEFORE touching or deleting existing $modDir.
 foreach ($req in @(
     $dist,
-    (Join-Path $dist 'SpireAdvisor.dll'),
-    (Join-Path $dist 'SpireAdvisor.json')
+    (Join-Path $dist 'SpireAdvisorPlus.dll'),
+    (Join-Path $dist 'SpireAdvisorPlus.json')
 )) {
     if (-not (Test-Path -LiteralPath $req)) {
         throw "Build output missing (run without -NoBuild first): $req"
@@ -137,7 +137,7 @@ if (Test-Path -LiteralPath $cfgPath) { $keep = Get-Content -LiteralPath $cfgPath
 $existingModels = Join-Path $modDir 'models'
 $modelsBackup = $null
 if (Test-Path -LiteralPath $existingModels) {
-    $modelsBackup = Join-Path (Split-Path -Parent $modDir) ".SpireAdvisor_models_backup_$PID"
+    $modelsBackup = Join-Path (Split-Path -Parent $modDir) ".SpireAdvisorPlus_models_backup_$PID"
     if (Test-Path -LiteralPath $modelsBackup) { Remove-Item -LiteralPath $modelsBackup -Recurse -Force }
     Move-Item -LiteralPath $existingModels -Destination $modelsBackup -Force
 }
@@ -156,4 +156,4 @@ try {
         Write-Host "Preserved existing models folder -> $restoredModels"
     }
 }
-Write-Host "Installed SpireAdvisor ($GameVersion) into $modDir"
+Write-Host "Installed SpireAdvisorPlus ($GameVersion) into $modDir"

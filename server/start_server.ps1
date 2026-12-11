@@ -1,5 +1,5 @@
-﻿<#
-Start the SpireAdvisor local TCP inference server on Windows.
+<#
+Start the SpireAdvisorPlus local TCP inference server on Windows.
 Auto-discovers *.pt checkpoints in ..\models\ (and auto-switches between character models when multiple are present)
 unless -Ckpt or -Model is passed.
 Creates ~/.spireadvisor/venv (or isolated ~/.spireadvisor/py311 portable Python 3.11 if Python is missing)
@@ -47,11 +47,13 @@ $repoDir = (Resolve-Path -LiteralPath (Join-Path $serverDir "..")).Path
 $serverPy = Join-Path $serverDir "advisor_server.py"
 $reqTxt = Join-Path $serverDir "requirements.txt"
 
-$verLabel = "v1.9.0 / STS2 v0.115.0"
+$verLabel = "v1.9.1 / STS2 v0.115.0"
 foreach ($candManifest in @(
+    (Join-Path $repoDir "SpireAdvisorPlus.json"),
     (Join-Path $repoDir "SpireAdvisor.json"),
+    (Join-Path $repoDir "mod\SpireAdvisorPlus\SpireAdvisorPlus.json"),
     (Join-Path $repoDir "mod\SpireAdvisor\SpireAdvisor.json"),
-    (Join-Path $repoDir "mod\SpireAdvisor.json")
+    (Join-Path $repoDir "mod\SpireAdvisorPlus.json")
 )) {
     if (Test-Path -LiteralPath $candManifest) {
         try {
@@ -78,11 +80,11 @@ $modeDesc = switch ($Model.ToLowerInvariant()) {
 if ($Ckpt) { $modeDesc = "指定权重文件: $Ckpt" }
 
 try {
-    $Host.UI.RawUI.WindowTitle = "SpireAdvisor 推理服务 ($modeDesc)"
+    $Host.UI.RawUI.WindowTitle = "SpireAdvisorPlus 推理服务 ($modeDesc)"
 } catch {}
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  SpireAdvisor 本地 AI 推理服务 ($verLabel)" -ForegroundColor Cyan
+Write-Host "  SpireAdvisorPlus 本地 AI 推理服务 ($verLabel)" -ForegroundColor Cyan
 Write-Host "  模式：$modeDesc"
 Write-Host "  首次运行会自动准备 Python 环境并安装 torch/numpy，请耐心等待。"
 Write-Host "============================================================" -ForegroundColor Cyan
@@ -220,7 +222,7 @@ function Enter-BootstrapLock {
                 return $null
             }
             if (-not $loggedWait) {
-                Write-Host "[提示] 检测到另一个 SpireAdvisor 实例正在初始化 Python 环境，等待其完成..." -ForegroundColor Yellow
+                Write-Host "[提示] 检测到另一个 SpireAdvisorPlus 实例正在初始化 Python 环境，等待其完成..." -ForegroundColor Yellow
                 $loggedWait = $true
             }
             Start-Sleep -Milliseconds 500
@@ -580,7 +582,7 @@ import hashlib, html, re, sys, urllib.parse, urllib.request, zipfile
 from html.parser import HTMLParser
 from pathlib import Path
 
-UA = "SpireAdvisor/1.7"
+UA = "SpireAdvisorPlus/1.7"
 mirrors = [
     "https://mirrors.aliyun.com/pypi/simple/pip/",
     "https://mirrors.cloud.tencent.com/pypi/simple/pip/",

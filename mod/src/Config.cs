@@ -49,7 +49,7 @@ public sealed class CustomSpeedPreset
 
 /// <summary>
 /// User configuration (SpireAdvisor.config.json), auto-generated with safe defaults on first launch.
-/// Stored next to SpireAdvisor.dll for local installs, or in %LOCALAPPDATA%\SpireAdvisor (~/Library/Application Support/SpireAdvisor
+/// Stored next to SpireAdvisorPlus.dll for local installs, or in %LOCALAPPDATA%\SpireAdvisor (~/Library/Application Support/SpireAdvisor
 /// on macOS) when loaded from Steam Workshop so Workshop updates never overwrite user settings.
 /// </summary>
 public sealed class Config

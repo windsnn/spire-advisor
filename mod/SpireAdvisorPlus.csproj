@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- SpireAdvisor: in-game AI advisor HUD & watchable auto-play for Slay the Spire 2 v0.115.0
+  <!-- SpireAdvisor Plus: in-game AI advisor HUD & watchable auto-play for Slay the Spire 2 v0.115.0
        (Windows + macOS: single managed .NET 9 assembly).
        Compiles the fair-play observation encoder (HostSrc/) against compile-time reference assemblies in refs/
        (at runtime, the game's own sts2.dll, GodotSharp.dll and 0Harmony.dll are used). -->
@@ -7,7 +7,7 @@
     <TargetFramework>net9.0</TargetFramework>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
-    <AssemblyName>SpireAdvisor</AssemblyName>
+    <AssemblyName>SpireAdvisorPlus</AssemblyName>
     <RootNamespace>SpireAdvisor</RootNamespace>
     <ImplicitUsings>disable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

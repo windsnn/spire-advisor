@@ -1,6 +1,6 @@
 #!/bin/sh
-# Uninstall SpireAdvisor mod from Slay the Spire 2 on macOS.
-# Removes ONLY <SlayTheSpire2.app>/Contents/MacOS/mods/SpireAdvisor.
+# Uninstall SpireAdvisorPlus mod from Slay the Spire 2 on macOS.
+# Removes ONLY <SlayTheSpire2.app>/Contents/MacOS/mods/SpireAdvisorPlus.
 set -eu
 
 DEFAULT_APP="$HOME/Library/Application Support/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.app"
@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-TARGET_DIR="$APP_PATH/Contents/MacOS/mods/SpireAdvisor"
+TARGET_DIR="$APP_PATH/Contents/MacOS/mods/SpireAdvisorPlus"
 if [ -e "$TARGET_DIR" ]; then
     rm -rf -- "$TARGET_DIR"
     echo "Removed $TARGET_DIR"

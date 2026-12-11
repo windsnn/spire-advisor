@@ -1,5 +1,5 @@
 <#
-Package SpireAdvisor into a ready-to-upload Steam Workshop workspace at workshop\upload\
+Package SpireAdvisorPlus into a ready-to-upload Steam Workshop workspace at workshop\upload\
 compatible with Mega Crit's official sts2-mod-uploader (ModUploader.exe).
 
 Output layout:
@@ -9,8 +9,8 @@ Output layout:
         previews\              # Optional gallery preview images (cleaned on every run)
         mod_id.txt             # Preserved automatically if already present from a previous upload
         content\               # Exact mod payload uploaded to Steam Workshop
-            SpireAdvisor.dll
-            SpireAdvisor.json
+            SpireAdvisorPlus.dll
+            SpireAdvisorPlus.json
             server\            # Bundled local Python inference sidecar (clean .py/.ps1/.sh only)
             vocab\             # Full v0.114.0 + v0.113.1 compatibility vocab/catalog tables
 
@@ -28,7 +28,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $buildScript = Join-Path $PSScriptRoot 'build_mod.ps1'
-$distDir = Join-Path $repoDir 'dist\SpireAdvisor'
+$distDir = Join-Path $repoDir 'dist\SpireAdvisorPlus'
 $workshopDir = Join-Path $repoDir 'workshop'
 $uploadDir = Join-Path $workshopDir 'upload'
 $contentDir = Join-Path $uploadDir 'content'
@@ -50,8 +50,8 @@ if (-not $NoBuild) {
 }
 
 $requiredDistFiles = @(
-    'SpireAdvisor.dll',
-    'SpireAdvisor.json',
+    'SpireAdvisorPlus.dll',
+    'SpireAdvisorPlus.json',
     'vocab\vocab.json',
     'vocab\catalog.json',
     'vocab\removal-ratings.json',
@@ -111,9 +111,9 @@ foreach ($req in (@($templatePath) + $descPaths)) {
 }
 
 # Validate ModManifest schema against STS2 v0.114.0 rules
-$manifestObj = Get-Content -LiteralPath (Join-Path $distDir 'SpireAdvisor.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-if ([string]::IsNullOrWhiteSpace($manifestObj.id)) { throw "SpireAdvisor.json missing required 'id'" }
-if ($manifestObj.has_dll -ne $true) { throw "SpireAdvisor.json must set has_dll=true" }
+$manifestObj = Get-Content -LiteralPath (Join-Path $distDir 'SpireAdvisorPlus.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if ([string]::IsNullOrWhiteSpace($manifestObj.id)) { throw "SpireAdvisorPlus.json missing required 'id'" }
+if ($manifestObj.has_dll -ne $true) { throw "SpireAdvisorPlus.json must set has_dll=true" }
 $expectedDll = Join-Path $distDir ($manifestObj.id + ".dll")
 if (-not (Test-Path -LiteralPath $expectedDll)) { throw "Expected DLL matching manifest id not found: $expectedDll" }
 

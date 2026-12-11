@@ -25,7 +25,7 @@ namespace SpireAdvisor;
 [ModInitializer("Init")]
 public static class Entry
 {
-    public const string Version = "1.9.0";
+    public const string Version = "1.9.1";
 
     public static bool IsBetaVersion =>
         Version.Contains("beta", StringComparison.OrdinalIgnoreCase)
@@ -68,14 +68,14 @@ public static class Entry
                 Log.Warn($"config load failed ({configPath}), using defaults: {ce.Message}");
                 Config = new Config();
             }
-            Log.Info($"SpireAdvisor {Version} init: mod dir {ModDir}, data dir {dataDir}, config {configPath}, server {Config.ServerHost}:{Config.ServerPort}, autoManage={Config.AutoManageServer}");
+            Log.Info($"SpireAdvisor+ {Version} init: mod dir {ModDir}, data dir {dataDir}, config {configPath}, server {Config.ServerHost}:{Config.ServerPort}, autoManage={Config.AutoManageServer}");
 
             // Start the managed local Python server early in the background so it warms up while the game boots.
             Server = new ManagedServer(Config, ModDir, dataDir);
             AppDomain.CurrentDomain.ProcessExit += (_, _) => Shutdown();
             Server.Start();
 
-            Harmony h = new Harmony("yuuluo.spireadvisor");
+            Harmony h = new Harmony("yuuluo.spireadvisorplus");
             TryInstallPatch("SelectionCapture", () => SelectionCapture.Install(h));
             TryInstallPatch("IntentTracker", () => IntentTracker.Install(h));
             TryInstallPatch("PreviewCloneGuard", () => PreviewCloneGuard.Install(h));

@@ -181,7 +181,7 @@ public sealed class Hud : IDisposable
         outer.AddChild(_expandedRoot);
 
         HBoxContainer head = Row(_expandedRoot, 6);
-        _title = MakeLabel(head, "◆ SpireAdvisor", 17, accent, bold: true);
+        _title = MakeLabel(head, "◆ SpireAdvisor+", 17, accent, bold: true);
         _versionTag = MakeLabel(head, "v" + Entry.Version, 12, accentDim, bold: true);
         if (Entry.IsBetaVersion)
         {
