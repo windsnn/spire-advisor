@@ -186,6 +186,75 @@ public static class Assist
     internal static bool Clickable(Control? c) => c != null && GodotObject.IsInstanceValid(c) && c.IsVisibleInTree() && !c.IsQueuedForDeletion() && (c is not NClickableControl cc || cc.IsEnabled);
 
     /// <summary>
+    /// The holder a pick of <paramref name="instances"/> should be marked / clicked on. Shared by the assist and the
+    /// highlighter so the frame is always on the card that would be clicked.
+    /// <para>
+    /// A merged class is ONE option made of several identical cards, and every copy is legal, but the copy that is
+    /// chosen must not depend on the node tree: the game reorders children while hovering (and the deck grid
+    /// virtualises off-window rows), so a "first holder in the tree" lookup makes the recommendation jump to another
+    /// copy under the cursor. The copy that comes first in the candidate list (CardSelectBuilder.Raw, fixed for the
+    /// whole prompt) is used instead. Hover previews are never candidates: they show the same CardModel again.
+    /// </para>
+    /// </summary>
+    internal static NCardHolder? PickHolder(Node screen, IReadOnlyCollection<CardModel> instances, CardSelectBuilder? builder)
+    {
+        if (!GodotObject.IsInstanceValid(screen) || instances.Count == 0)
+        {
+            return null;
+        }
+        IReadOnlyList<CardModel>? raw = builder?.Raw;
+        NCardHolder? best = null;
+        int bestRank = int.MaxValue;
+        foreach (NCardHolder h in FindAll<NCardHolder>(screen))
+        {
+            if (!GodotObject.IsInstanceValid(h) || h.IsQueuedForDeletion() || !h.IsVisibleInTree())
+            {
+                continue;
+            }
+            if (h.CardModel == null || !instances.Contains(h.CardModel) || InHoverPreview(h))
+            {
+                continue;
+            }
+            int rank = 0;
+            if (raw != null)
+            {
+                rank = -1;
+                for (int i = 0; i < raw.Count; i++)
+                {
+                    if (ReferenceEquals(raw[i], h.CardModel))
+                    {
+                        rank = i;
+                        break;
+                    }
+                }
+                if (rank < 0)
+                {
+                    continue;
+                }
+            }
+            if (rank < bestRank)
+            {
+                bestRank = rank;
+                best = h;
+            }
+        }
+        return best;
+    }
+
+    /// <summary>A holder that lives in one of the game's hover / enlarge previews (the same card drawn a second time).</summary>
+    private static bool InHoverPreview(Node n)
+    {
+        for (Node? p = n; p != null; p = p.GetParent())
+        {
+            if (p is NPreviewCardHolder or NCardPreviewContainer or NGridCardPreviewContainer or NMessyCardPreviewContainer)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Typed helper locating the confirm button on concrete card selection screens (preferring preview confirm when open).
     /// Shared by Assist (ConfirmSelection / Skip) and Highlighter so both agree on the exact target node.
     /// </summary>
@@ -588,7 +657,7 @@ public static class Assist
                 {
                     return false;
                 }
-                NCardHolder? holder = FindAll<NCardHolder>(screen).FirstOrDefault(x => x.CardModel != null && instances.Contains(x.CardModel) && x.IsVisibleInTree());
+                NCardHolder? holder = PickHolder(screen, instances, b);
                 if (screen is NCardGridSelectionScreen grid && grid._grid != null)
                 {
                     NCardGrid cardGrid = grid._grid;

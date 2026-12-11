@@ -2501,7 +2501,7 @@ public sealed class AdvisorLoop : IDisposable
             return;
         }
         _nextResolve = now + 400;
-        _marks.Set(_shownKind, _shownActions, _shownSelKind, _shownPicked, _shownSelection, _ranked, _shownState == ScanState.Auto);
+        _marks.Set(_shownKind, _shownActions, _shownSelKind, _shownPicked, _shownSelection, _ranked, _shownState == ScanState.Auto, _serial);
     }
 
     /// <summary>
@@ -2557,7 +2557,7 @@ public sealed class AdvisorLoop : IDisposable
                 }
             }
         }
-        _marks.Set(_shownKind, _shownActions, _shownSelKind, _shownPicked, _shownSelection, ranked, _shownState == ScanState.Auto);
+        _marks.Set(_shownKind, _shownActions, _shownSelKind, _shownPicked, _shownSelection, ranked, _shownState == ScanState.Auto, _serial);
     }
 
     private async System.Threading.Tasks.Task TriggerFloorRewindAsync()

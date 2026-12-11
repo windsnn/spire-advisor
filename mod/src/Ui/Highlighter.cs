@@ -220,7 +220,8 @@ public static class UiLocator
                 }
                 else if (top is Node screen && GodotObject.IsInstanceValid(screen))
                 {
-                    Add(into, Assist.FindAll<NCardHolder>(screen).FirstOrDefault(h => GodotObject.IsInstanceValid(h) && h.CardModel != null && instances.Contains(h.CardModel) && h.IsVisibleInTree())?.Hitbox, 0);
+                    // Same instance the assist would press, never the node-tree-first copy (hover reorders children).
+                    Add(into, Assist.PickHolder(screen, instances, b)?.Hitbox, 0);
                 }
                 return;
             }
@@ -391,6 +392,8 @@ public sealed class Highlighter
     private readonly List<Mark> _marks = new List<Mark>();
     private readonly List<UiTarget> _tmp = new List<UiTarget>(4);
     private readonly float _scale;
+    private readonly Dictionary<(int row, int role), Control> _bound = new Dictionary<(int, int), Control>();
+    private long _boundSerial = -1;
     private int _used;
     private double _t;
 
@@ -445,9 +448,14 @@ public sealed class Highlighter
 
     /// <summary>Marks the actions of <paramref name="ranked"/> (row index, probability, already merged by label) on the game UI.</summary>
     public void Set(DecisionKind kind, IReadOnlyList<LegalAction> actions, CardSelectKind selKind, IReadOnlyCollection<CardModel> picked, CardSelectBuilder? selection,
-        IReadOnlyList<(int row, double prob)> ranked, bool auto)
+        IReadOnlyList<(int row, double prob)> ranked, bool auto, long serial)
     {
         Clear();
+        if (serial != _boundSerial)
+        {
+            _bound.Clear();
+            _boundSerial = serial;
+        }
         if (!Enabled)
         {
             return;
@@ -458,6 +466,19 @@ public sealed class Highlighter
         {
             LegalAction act = actions[ranked[rank].row];
             UiLocator.Find(kind, act, selKind, picked, selection, _tmp);
+            // Keep every mark on the node it was first drawn on for THIS decision. The lookup runs again on each
+            // refresh (nodes move, cards are re-parented while hovering), and a merged option has several identical
+            // cards: re-resolving by tree order could put the recommendation on another copy under the cursor.
+            if (_bound.TryGetValue((ranked[rank].row, 0), out Control? sticky))
+            {
+                int si = _tmp.FindIndex(x => x.Role == 0 && ReferenceEquals(x.Node, sticky));
+                if (si > 0)
+                {
+                    UiTarget keep = _tmp[si];
+                    _tmp.RemoveAt(si);
+                    _tmp.Insert(0, keep);
+                }
+            }
             foreach (UiTarget t in _tmp)
             {
                 if (rank > 0 && t.Role == 1)
@@ -469,6 +490,10 @@ public sealed class Highlighter
                     continue; // a better-ranked action already marks this node (e.g. the merchant for every purchase)
                 }
                 Mark m = Next();
+                if (t.Role == 0)
+                {
+                    _bound[(ranked[rank].row, 0)] = t.Node;
+                }
                 // overlapping hand cards: only the recommended one gets a frame, the others just their badge
                 m.BadgeOnly = rank > 0 && act.Verb == Verb.PlayCard && t.Role == 0;
                 m.Node = t.Node;
