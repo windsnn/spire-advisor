@@ -669,19 +669,8 @@ public sealed class TopBarHpPopup : IDisposable
             PotionStash.StashedPotionItem item = stashed[i];
             PotionStash.TryResolvePreview(item, out PotionModel? model);
             string title = model != null ? model.Title.GetFormattedText() : (zh ? "未知药水" : "Potion");
-            string desc = "";
-            if (model != null)
-            {
-                try { desc = model.DynamicDescription.GetFormattedText(); }
-                catch
-                {
-                    try { desc = model.Description.GetFormattedText(); } catch { }
-                }
-            }
             Button itemBtn = MakePotionSlotButton(_stashGrid, model?.Image, ShortLabel(title, 7), 32);
-            itemBtn.TooltipText = string.IsNullOrEmpty(desc)
-                ? (zh ? $"{title}\n点击取回药水栏" : $"{title}\nClick to retrieve")
-                : (zh ? $"{title}\n{desc}\n点击取回药水栏" : $"{title}\n{desc}\nClick to retrieve");
+            itemBtn.TooltipText = zh ? $"{title}\n点击取回药水栏" : $"{title}\nClick to retrieve";
             itemBtn.Pressed += () =>
             {
                 (bool ok, string msg) = PotionStash.RetrieveAt(GetPlayer(), stashIdx);
