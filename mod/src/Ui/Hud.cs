@@ -689,7 +689,7 @@ public sealed class Hud : IDisposable
 
     public static Color WinColor(double p) => p >= 0.6 ? Good : p >= 0.3 ? Mid : Bad;
 
-    public static bool TryComputeCombatHpDelta(double? hpPred, int? curHp, int? maxHp, out int delta, out int predEndHp, out double ratio)
+    public static bool TryComputeCombatHpDelta(double? hpPred, int? curHp, int? maxHp, out double delta, out double predEndHp, out double ratio)
     {
         delta = 0;
         predEndHp = 0;
@@ -699,18 +699,33 @@ public sealed class Hud : IDisposable
             return false;
         }
         ratio = Math.Clamp(hpPred.Value, 0.0, 1.0);
-        predEndHp = Math.Clamp((int)Math.Round(ratio * maxHp.Value, MidpointRounding.AwayFromZero), 0, maxHp.Value);
-        delta = predEndHp - curHp.Value;
+        predEndHp = Math.Round(ratio * maxHp.Value, 1, MidpointRounding.AwayFromZero);
+        if (predEndHp < 0)
+        {
+            predEndHp = 0;
+        }
+        delta = Math.Round(predEndHp - curHp.Value, 1, MidpointRounding.AwayFromZero);
+        if (delta == 0)
+        {
+            delta = 0; // collapse -0.0 so a neutral result never renders as "-0.0".
+        }
         return true;
     }
 
-    public static Color HpDeltaColor(int delta, int? curHp)
+    /// <summary>One-decimal signed HP delta text (<c>+0.4</c> / <c>-12.3</c>), invariant so it reads the same in every locale.</summary>
+    public static string FormatHpDelta(double delta)
+    {
+        string s = delta.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+        return delta > 0 ? "+" + s : s;
+    }
+
+    public static Color HpDeltaColor(double delta, int? curHp)
     {
         if (delta >= 0)
         {
             return Good;
         }
-        int loss = -delta;
+        double loss = -delta;
         if (loss >= 15 || (curHp.HasValue && curHp.Value > 0 && loss * 4 >= curHp.Value))
         {
             return Bad;
@@ -736,14 +751,13 @@ public sealed class Hud : IDisposable
         _value.Text = value.HasValue ? "V " + value.Value.ToString("0.000") : "";
         _hasHpMetric = hpPred.HasValue;
         _hp.Visible = _hasHpMetric;
-        if (TryComputeCombatHpDelta(hpPred, curHp, maxHp, out int delta, out int predEndHp, out double ratio))
+        if (TryComputeCombatHpDelta(hpPred, curHp, maxHp, out double delta, out double predEndHp, out double ratio))
         {
-            string sign = delta > 0 ? "+" + delta : delta.ToString();
-            _hp.Text = (zh ? "预计战损 " : "Est. ΔHP ") + sign;
+            _hp.Text = (zh ? "预计战损 " : "Est. ΔHP ") + FormatHpDelta(delta);
             _hp.AddThemeColorOverride("font_color", HpDeltaColor(delta, curHp));
             _hp.TooltipText = zh
-                ? $"预计战后 HP: {predEndHp}/{maxHp} ({ratio * 100:0}%)\n当前 HP: {curHp}/{maxHp}"
-                : $"Est. post-combat HP: {predEndHp}/{maxHp} ({ratio * 100:0}%)\nCurrent HP: {curHp}/{maxHp}";
+                ? $"预计战后 HP: {predEndHp:0.0}/{maxHp} ({ratio * 100:0.0}%)\n当前 HP: {curHp}/{maxHp}"
+                : $"Est. post-combat HP: {predEndHp:0.0}/{maxHp} ({ratio * 100:0.0}%)\nCurrent HP: {curHp}/{maxHp}";
         }
         else if (hpPred.HasValue)
         {

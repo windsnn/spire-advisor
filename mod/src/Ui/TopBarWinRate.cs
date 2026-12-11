@@ -254,7 +254,7 @@ public sealed class TopBarWinRate : IDisposable
             MouseFilter = Control.MouseFilterEnum.Ignore,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Left,
-            CustomMinimumSize = new Vector2(44, 80),
+            CustomMinimumSize = new Vector2(62, 80),
         };
         ApplyTopBarStyle(hpVal, numFont, fontSize: 32, outlineSize: 12, shadowX: 5, shadowY: 4, Hud.Muted);
         hpBox.AddChild(hpVal);
@@ -335,18 +335,21 @@ public sealed class TopBarWinRate : IDisposable
             _hpBox.Visible = showHp;
             if (showHp)
             {
-                string key = $"{zh}|{_hpPred:0.0000}|{_curHp}|{_maxHp}";
+                bool ok = Hud.TryComputeCombatHpDelta(_hpPred, _curHp, _maxHp, out double delta, out double predEndHp, out double ratio);
+                string key = ok
+                    ? $"{zh}|{Hud.FormatHpDelta(delta)}|{predEndHp:0.0}|{ratio:0.000}|{_maxHp}"
+                    : $"{zh}|pct|{_hpPred:0.0000}|{_maxHp}";
                 if (key != _renderedHpKey)
                 {
                     _renderedHpKey = key;
                     _hpPrefixLabel.Text = zh ? "战损" : "ΔHP";
-                    if (Hud.TryComputeCombatHpDelta(_hpPred, _curHp, _maxHp, out int delta, out int predEndHp, out double ratio))
+                    if (ok)
                     {
-                        _hpValueLabel.Text = delta > 0 ? "+" + delta : delta.ToString();
+                        _hpValueLabel.Text = Hud.FormatHpDelta(delta);
                         _hpValueLabel.AddThemeColorOverride("font_color", Hud.HpDeltaColor(delta, _curHp));
                         _hpBox.TooltipText = zh
-                            ? $"预计战后 HP: {predEndHp}/{_maxHp} ({ratio * 100:0}%)"
-                            : $"Est. post-combat HP: {predEndHp}/{_maxHp} ({ratio * 100:0}%)";
+                            ? $"预计战后 HP: {predEndHp:0.0}/{_maxHp} ({ratio * 100:0.0}%)"
+                            : $"Est. post-combat HP: {predEndHp:0.0}/{_maxHp} ({ratio * 100:0.0}%)";
                     }
                     else
                     {
