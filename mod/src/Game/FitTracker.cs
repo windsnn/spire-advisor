@@ -10,12 +10,16 @@ namespace SpireAdvisor.Game;
 /// Entries are keyed by the identity of the decision point (kind + floor + the room/prompt it belongs to), not by the
 /// individual click. Re-asking the same point (skip a card reward and come back, re-open a reward screen, replay a
 /// selection) therefore REPLACES its entry instead of adding a second sample, so the number always reflects where the
-/// player finally landed.
+/// player finally landed. A card-select prompt is scored once, when the prompt completes, never per tick of a candidate.
 /// <para>
 /// Each entry is scored as the probability mass of the set actually taken divided by the mass of the best set of the
 /// same size (<c>Σp(chosen) / Σp(top |k|)</c>). For a single choice this is exactly the relative score
 /// <c>exp(Δlogit)</c>; for a multi-pick screen it makes the ORDER of the picks irrelevant, which is what matters when a
 /// reward list or a shop is consumed.
+/// </para>
+/// <para>
+/// The weight of an entry is the model's certainty: entropy normalised by a uniform choice over the same N options, so
+/// a sharp policy over a wide screen counts almost fully and a coin flip counts for <see cref="MinWeight"/>.
 /// </para>
 /// </remarks>
 public sealed class FitTracker
@@ -234,7 +238,8 @@ public sealed class FitTracker
         }
     }
 
-    /// <summary>Up to three lowest-scoring decision points, worst first.</summary>
+    /// <summary>Up to three decision points the model was confident about and the player still left: ranked by weighted
+    /// regret (confidence x deviation), worst first.</summary>
     public IReadOnlyList<WorstStep> Worst
     {
         get
@@ -248,7 +253,10 @@ public sealed class FitTracker
                     {
                         continue;
                     }
-                    int idx = worst.FindIndex(x => e.Score < x.Score);
+                    // Weighted regret: a confident policy the player went against matters far more than a step the model
+                    // itself was clueless about, which would otherwise flood the list with coin flips.
+                    double regret = e.Weight * (1.0 - e.Score);
+                    int idx = worst.FindIndex(x => regret > x.Weight * (1.0 - x.Score));
                     if (idx < 0)
                     {
                         idx = worst.Count;
@@ -326,8 +334,8 @@ public sealed class FitTracker
     }
 
     /// <summary>
-    /// Drops every entry at or above <paramref name="floor"/>: used when the run moves backwards (floor rewind or a
-    /// save/load back to an earlier point) so the abandoned future never keeps counting.
+    /// Drops every entry at or above <paramref name="floor"/>: used when the run moves backwards (a save/load back to
+    /// an earlier point) so the abandoned future never keeps counting.
     /// </summary>
     public void PruneAtOrAboveFloor(int floor)
     {
