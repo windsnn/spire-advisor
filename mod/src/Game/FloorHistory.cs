@@ -73,6 +73,7 @@ public static class FloorHistory
             target,
             prefix: new HarmonyMethod(typeof(FloorHistory), nameof(OnSaveRunPrefix)));
         PatchCount = 1;
+        SetStashBridge(PotionStash.ExportJson, PotionStash.ImportJson);
         EnsureLoadedFromDisk();
     }
 
@@ -99,6 +100,7 @@ public static class FloorHistory
         int floorReached = save.FloorReached;
         int displayFloor = Math.Max(1, floorReached + 1);
         long startTime = save.StartTime;
+        PotionStash.BindRunStartTime(startTime);
         string saveJson = JsonSerializationUtility.ToJson(save);
         if (string.IsNullOrEmpty(saveJson))
         {

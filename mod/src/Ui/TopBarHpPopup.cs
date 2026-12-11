@@ -1,16 +1,20 @@
 using System;
+using System.Collections.Generic;
 using Godot;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.HoverTips;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.HoverTips;
 using MegaCrit.Sts2.Core.Nodes.TopBar;
-using NTopBarHp = MegaCrit.sts2.Core.Nodes.TopBar.NTopBarHp;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Decisions;
+using SpireAdvisor.Game;
+using InputEvent = Godot.InputEvent;
+using NTopBarHp = MegaCrit.sts2.Core.Nodes.TopBar.NTopBarHp;
 
 namespace SpireAdvisor.Ui;
 
@@ -43,6 +47,8 @@ public sealed class TopBarHpPopup : IDisposable
     private int _initialFloorHp = -1;
     private int _lastRenderedHp = -1;
     private int _lastRenderedMaxHp = -1;
+    private string _lastPotionSignature = "";
+    private int _lastStashRevision = -1;
     private double _feedbackUntilMs;
     private bool _rewindConfirmPending;
     private double _rewindConfirmUntilMs;
@@ -447,7 +453,11 @@ public sealed class TopBarHpPopup : IDisposable
         {
             return;
         }
-        if (creature.CurrentHp != _lastRenderedHp || creature.MaxHp != _lastRenderedMaxHp)
+        string potionSig = ComputePotionSignature(GetPlayer());
+        if (creature.CurrentHp != _lastRenderedHp
+            || creature.MaxHp != _lastRenderedMaxHp
+            || potionSig != _lastPotionSignature
+            || PotionStash.Revision != _lastStashRevision)
         {
             RefreshDynamicContent();
         }
@@ -498,22 +508,203 @@ public sealed class TopBarHpPopup : IDisposable
             _prevFloorBtn.Disabled = false;
         }
 
-        RebuildPotionPlaceholderIfEmpty();
+        RebuildPotionControls();
         _panel.ResetSize();
         UpdateAnchorPosition();
     }
 
-    private void RebuildPotionPlaceholderIfEmpty()
+    private void RebuildPotionControls()
     {
+        bool zh = Labels.Chinese;
+        Player? player = GetPlayer();
+        _lastPotionSignature = ComputePotionSignature(player);
+        _lastStashRevision = PotionStash.Revision;
+
         foreach (Node child in _potionActionsRow.GetChildren())
         {
             child.QueueFree();
         }
-        bool zh = Labels.Chinese;
-        Button placeholderBtn = MakeActionButton(_potionActionsRow, zh ? "暂存药水" : "Stash Potion", 30);
-        placeholderBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        placeholderBtn.Disabled = true;
-        placeholderBtn.TooltipText = zh ? "药水暂存功能将在下一段启用" : "Potion stash coming in next step";
+        foreach (Node child in _stashGrid.GetChildren())
+        {
+            child.QueueFree();
+        }
+
+        // Row 3: Quick stash buttons for occupied potion slots + "Stash All"
+        int occupiedCount = 0;
+        if (player != null)
+        {
+            IReadOnlyList<PotionModel?> slots = player.PotionSlots;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                PotionModel? potion = slots[i];
+                if (potion == null)
+                {
+                    continue;
+                }
+                occupiedCount++;
+                int slotIdx = i;
+                string title = potion.Title.GetFormattedText();
+                Button slotBtn = MakePotionSlotButton(_potionActionsRow, potion.Image, ShortLabel(title, 6), 30);
+                slotBtn.TooltipText = zh ? $"点击暂存 [{title}]" : $"Click to stash [{title}]";
+                slotBtn.Pressed += () =>
+                {
+                    (bool ok, string msg) = PotionStash.StashSlot(GetPlayer(), slotIdx);
+                    RefreshDynamicContent();
+                    if (ok)
+                    {
+                        HpModified?.Invoke();
+                    }
+                    else if (!string.IsNullOrEmpty(msg))
+                    {
+                        ShowFeedback(msg, isWarn: true);
+                    }
+                };
+            }
+
+            if (occupiedCount > 0)
+            {
+                Button allBtn = MakeActionButton(_potionActionsRow, zh ? "全存" : "All", 30);
+                allBtn.CustomMinimumSize = new Vector2(46, 30);
+                allBtn.TooltipText = zh ? "暂存当前所有药水" : "Stash all held potions";
+                allBtn.Pressed += () =>
+                {
+                    (int cnt, string msg) = PotionStash.StashAll(GetPlayer());
+                    RefreshDynamicContent();
+                    if (cnt > 0)
+                    {
+                        HpModified?.Invoke();
+                    }
+                    else if (!string.IsNullOrEmpty(msg))
+                    {
+                        ShowFeedback(msg, isWarn: true);
+                    }
+                };
+            }
+        }
+
+        if (occupiedCount == 0)
+        {
+            Button emptyHint = MakeActionButton(_potionActionsRow, zh ? "当前无药水可暂存" : "No potions to stash", 30);
+            emptyHint.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+            emptyHint.Disabled = true;
+        }
+
+        // Row 4: Stashed potions grid ("药")
+        IReadOnlyList<PotionStash.StashedPotionItem> stashed = PotionStash.GetItems();
+        _stashHeaderLabel.Text = zh
+            ? (stashed.Count > 0 ? $"药水暂存仓 ({stashed.Count})" : "药水暂存仓")
+            : (stashed.Count > 0 ? $"Potion Stash ({stashed.Count})" : "Potion Stash");
+        _stashEmptyLabel.Visible = stashed.Count == 0;
+        _stashGrid.Visible = stashed.Count > 0;
+
+        for (int i = 0; i < stashed.Count; i++)
+        {
+            int stashIdx = i;
+            PotionStash.StashedPotionItem item = stashed[i];
+            PotionStash.TryResolvePreview(item, out PotionModel? model);
+            string title = model != null ? model.Title.GetFormattedText() : (zh ? "未知药水" : "Potion");
+            string desc = "";
+            if (model != null)
+            {
+                try { desc = model.DynamicDescription.GetFormattedText(); }
+                catch
+                {
+                    try { desc = model.Description.GetFormattedText(); } catch { }
+                }
+            }
+            Button itemBtn = MakePotionSlotButton(_stashGrid, model?.Image, ShortLabel(title, 7), 32);
+            itemBtn.TooltipText = string.IsNullOrEmpty(desc)
+                ? (zh ? $"{title}\n点击取回药水栏" : $"{title}\nClick to retrieve")
+                : (zh ? $"{title}\n{desc}\n点击取回药水栏" : $"{title}\n{desc}\nClick to retrieve");
+            itemBtn.Pressed += () =>
+            {
+                (bool ok, string msg) = PotionStash.RetrieveAt(GetPlayer(), stashIdx);
+                RefreshDynamicContent();
+                if (ok)
+                {
+                    HpModified?.Invoke();
+                }
+                else if (!string.IsNullOrEmpty(msg))
+                {
+                    ShowFeedback(msg, isWarn: true);
+                }
+            };
+        }
+    }
+
+    private static string ShortLabel(string text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text) || text.Length <= maxChars)
+        {
+            return text;
+        }
+        return text.Substring(0, Math.Max(1, maxChars - 1)) + "…";
+    }
+
+    private static string ComputePotionSignature(Player? player)
+    {
+        if (player == null)
+        {
+            return "";
+        }
+        IReadOnlyList<PotionModel?> slots = player.PotionSlots;
+        System.Text.StringBuilder sb = new System.Text.StringBuilder();
+        for (int i = 0; i < slots.Count; i++)
+        {
+            sb.Append(slots[i]?.Id.Entry ?? "_");
+            sb.Append('|');
+        }
+        return sb.ToString();
+    }
+
+    private static Button MakePotionSlotButton(Node parent, Texture2D? icon, string labelText, int minHeight)
+    {
+        Button btn = MakeActionButton(parent, "", minHeight);
+        btn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+
+        HBoxContainer inner = new HBoxContainer
+        {
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            Alignment = BoxContainer.AlignmentMode.Center,
+        };
+        inner.SetAnchorsPreset(Control.LayoutPreset.FullRect);
+        inner.AddThemeConstantOverride("separation", 4);
+        btn.AddChild(inner);
+
+        if (icon != null)
+        {
+            TextureRect tex = new TextureRect
+            {
+                Texture = icon,
+                CustomMinimumSize = new Vector2(20, 20),
+                ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+                StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
+                MouseFilter = Control.MouseFilterEnum.Ignore,
+            };
+            inner.AddChild(tex);
+        }
+
+        Label lbl = new Label
+        {
+            Text = labelText,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (Hud.BodyFont != null)
+        {
+            lbl.AddThemeFontOverride("font", Hud.BodyFont);
+        }
+        lbl.AddThemeFontSizeOverride("font_size", 12);
+        lbl.AddThemeColorOverride("font_color", Hud.Cream);
+        inner.AddChild(lbl);
+
+        return btn;
+    }
+
+    private static Player? GetPlayer()
+    {
+        RunState? state = RunManager.Instance?.DebugOnlyGetState();
+        return state != null && state.Players.Count > 0 ? state.Players[0] : null;
     }
 
     private void UpdateAnchorPosition()
