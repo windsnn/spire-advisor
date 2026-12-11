@@ -142,7 +142,8 @@ public sealed class AdvisorLoop : IDisposable
         _assistKey = ParseKeyOrDefault(cfg.AssistKey, Key.F9);
         _autoplayKey = ParseKeyOrDefault(cfg.AutoplayKey, Key.F10);
         _settingsKey = ParseKeyOrDefault(cfg.SettingsKey, Key.F11);
-        _topBarWinRate = new TopBarWinRate(cfg.ShowTopbarWinrate);
+        _topBarWinRate = new TopBarWinRate(cfg.ShowTopbarWinrate, cfg.ShowCombatHpLoss);
+        _topBarWinRate.HpLossToggled = SetShowCombatHpLoss;
         _autoPlay.OnAutoPaused = msg =>
         {
             _autoPlayWarning = msg;
@@ -168,7 +169,7 @@ public sealed class AdvisorLoop : IDisposable
         Vector2? settingsPos,
         bool reopenSettings)
     {
-        _hud = new Hud(_root, _cfg.HudScale, hudPos, hudVisible, hudDetailed, hudCollapsed);
+        _hud = new Hud(_root, _cfg.HudScale, hudPos, hudVisible, hudDetailed, hudCollapsed, _cfg.ShowCombatHpLoss);
         _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey);
         _marks = new Highlighter(_root, _cfg.HudScale) { Enabled = _cfg.HighlightEnabled };
         _settings = new SettingsPanel(
@@ -199,6 +200,8 @@ public sealed class AdvisorLoop : IDisposable
             _autoPlay.ApplyConfig(_cfg);
             _marks.Enabled = _cfg.HighlightEnabled;
             _topBarWinRate.Enabled = _cfg.ShowTopbarWinrate;
+            _topBarWinRate.ShowHpLoss = _cfg.ShowCombatHpLoss;
+            _hud.SetShowHpLoss(_cfg.ShowCombatHpLoss);
             _topBarWinRate.Sync(IsInSoloRun());
             _lastMarked = -1;
             RefreshBackgroundGuard();
@@ -214,6 +217,7 @@ public sealed class AdvisorLoop : IDisposable
         _settings.RefreshModelsRequested = () => RequestListModels(refresh: true);
         _hud.OpenSettings = () => _settings.Toggle();
         _hud.DetailToggled = () => Render();
+        _hud.HpLossToggled = SetShowCombatHpLoss;
         _hud.CollapsedChanged = collapsed =>
         {
             _cfg.HudCollapsed = collapsed;
@@ -344,6 +348,7 @@ public sealed class AdvisorLoop : IDisposable
             {
                 _runPwin = null;
                 _topBarWinRate.SetWinRate(null);
+                _topBarWinRate.SetCombatHpLoss(null, null, null);
             }
             _topBarWinRate.Sync(IsInSoloRun());
             if (now >= _nextScan)
@@ -772,6 +777,7 @@ public sealed class AdvisorLoop : IDisposable
                 _reply = null;
                 _runPwin = null;
                 _topBarWinRate.SetWinRate(null);
+                _topBarWinRate.SetCombatHpLoss(null, null, null);
                 _askedOpen = false;
                 _askedHash = 0;
                 _askedStep = -1;
@@ -1013,6 +1019,7 @@ public sealed class AdvisorLoop : IDisposable
         _reply = null;
         _runPwin = null;
         _topBarWinRate.SetWinRate(null);
+        _topBarWinRate.SetCombatHpLoss(null, null, null);
         _shownActions.Clear();
         _shownLabels.Clear();
         _shownPicked.Clear();
@@ -1681,6 +1688,7 @@ public sealed class AdvisorLoop : IDisposable
         }
         _hud.SetMetrics(pwin, Num(reply["value"]), inCombat ? Num(reply["hp_pred"]) : null, Num(reply["floors_pred"]),
             Num(reply["infer_ms"]) + _encodeMs, curHp, maxHp);
+        _topBarWinRate.SetCombatHpLoss(inCombat ? Num(reply["hp_pred"]) : null, curHp, maxHp);
         JsonArray acts = (JsonArray)reply["actions"]!;
         // Collapse identical actions (e.g. duplicate cards in hand) while STRICTLY preserving the server's
         // single-action policy order (firstOrder) so HUD Top-1, gold highlight, F9 AssistTop, and F10 AutoPlay
@@ -1787,6 +1795,19 @@ public sealed class AdvisorLoop : IDisposable
             }
         }
         _marks.Set(_shownKind, _shownActions, _shownSelKind, _shownPicked, _shownSelection, ranked, _shownState == ScanState.Auto);
+    }
+
+    private void SetShowCombatHpLoss(bool enabled)
+    {
+        if (_cfg.ShowCombatHpLoss != enabled)
+        {
+            _cfg.ShowCombatHpLoss = enabled;
+            try { _cfg.Save(_configPath); } catch { }
+        }
+        _hud.SetShowHpLoss(enabled);
+        _topBarWinRate.ShowHpLoss = enabled;
+        _settings.RefreshFromConfig();
+        Render();
     }
 
     private static bool TryGetPlayerHp(out int curHp, out int maxHp)

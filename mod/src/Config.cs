@@ -112,6 +112,7 @@ public sealed class Config
     [JsonPropertyName("start_detailed")] public bool StartDetailed { get; set; } = false;
     [JsonPropertyName("hud_collapsed")] public bool HudCollapsed { get; set; } = false;
     [JsonPropertyName("show_topbar_winrate")] public bool ShowTopbarWinrate { get; set; } = true;
+    [JsonPropertyName("show_combat_hp_loss")] public bool ShowCombatHpLoss { get; set; } = true;
 
     private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true };
 
@@ -282,6 +283,7 @@ public sealed class Config
         HighlightTopK = d.HighlightTopK;
         AssistClickEnabled = d.AssistClickEnabled;
         ShowTopbarWinrate = d.ShowTopbarWinrate;
+        ShowCombatHpLoss = d.ShowCombatHpLoss;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
         AutoplayGameMode = d.AutoplayGameMode;
         AutoplayCharacter = d.AutoplayCharacter;
