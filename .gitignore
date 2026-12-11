@@ -6,6 +6,7 @@ modelib-mod/adapter/obj/
 modelib-mod/tests/ParityVerifier/bin/
 modelib-mod/tests/ParityVerifier/obj/
 dist/
+.scratch/
 workshop/upload/
 workshop/uploader/
 workshop-modelib/upload/
