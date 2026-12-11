@@ -9,7 +9,6 @@ using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.HoverTips;
 using MegaCrit.Sts2.Core.Nodes.TopBar;
-using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Decisions;
 using SpireAdvisor.Game;
@@ -20,7 +19,7 @@ namespace SpireAdvisor.Ui;
 
 /// <summary>
 /// Quick-control popover anchored directly beneath the top-bar HP display (<see cref="NTopBarHp"/>).
-/// Supports immediate HP adjustments (- / reset to floor-entry / +), floor rewind, and potion stashing.
+/// Supports immediate HP adjustments (- / restore unmodified / +), floor rewind, and potion stashing.
 /// </summary>
 public sealed class TopBarHpPopup : IDisposable
 {
@@ -41,10 +40,11 @@ public sealed class TopBarHpPopup : IDisposable
 
     private float _scale;
     private NTopBarHp? _attachedHp;
-    private RunState? _trackedRun;
-    private int _trackedFloor = -1;
-    private AbstractRoom? _trackedBaseRoom;
-    private int _initialFloorHp = -1;
+    private Creature? _trackedCreature;
+    private int _unmodifiedHp = -1;
+    private int _lastTrackedMaxHp = -1;
+    private bool _hasManualOverride;
+    private bool _applyingManualHp;
     private int _lastRenderedHp = -1;
     private int _lastRenderedMaxHp = -1;
     private string _lastPotionSignature = "";
@@ -123,7 +123,7 @@ public sealed class TopBarHpPopup : IDisposable
 
         _resetBtn = MakeActionButton(hpRow, "↺", 36);
         _resetBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
-        _resetBtn.Pressed += OnResetInitialHp;
+        _resetBtn.Pressed += OnResetOriginalHp;
 
         _plusBtn = MakeActionButton(hpRow, "+", 36);
         _plusBtn.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
@@ -204,10 +204,10 @@ public sealed class TopBarHpPopup : IDisposable
         if (!inSoloRun)
         {
             DetachHpNode();
-            _trackedRun = null;
-            _trackedFloor = -1;
-            _trackedBaseRoom = null;
-            _initialFloorHp = -1;
+            DetachTrackedCreature();
+            _unmodifiedHp = -1;
+            _lastTrackedMaxHp = -1;
+            _hasManualOverride = false;
             if (_layer.Visible)
             {
                 Hide();
@@ -227,7 +227,7 @@ public sealed class TopBarHpPopup : IDisposable
             }
         }
 
-        TrackFloorEntryHp();
+        TrackPlayerCreature();
 
         if (_layer.Visible)
         {
@@ -278,28 +278,79 @@ public sealed class TopBarHpPopup : IDisposable
         UpdateAnchorPosition();
     }
 
-    private void TrackFloorEntryHp()
+    private void TrackPlayerCreature()
     {
-        RunState? state = RunManager.Instance?.DebugOnlyGetState();
-        if (state == null || state.Players.Count == 0)
+        Creature? creature = GetPlayerCreature();
+        if (!ReferenceEquals(creature, _trackedCreature))
         {
+            DetachTrackedCreature();
+            if (creature != null)
+            {
+                _trackedCreature = creature;
+                _trackedCreature.CurrentHpChanged += OnCreatureCurrentHpChanged;
+                _unmodifiedHp = creature.CurrentHp;
+                _lastTrackedMaxHp = Math.Max(1, creature.MaxHp);
+                _hasManualOverride = false;
+                _lastRenderedHp = -1;
+                _lastRenderedMaxHp = -1;
+            }
             return;
         }
-        Creature? creature = state.Players[0]?.Creature;
+
+        if (creature != null && !_hasManualOverride)
+        {
+            _unmodifiedHp = creature.CurrentHp;
+            _lastTrackedMaxHp = Math.Max(1, creature.MaxHp);
+        }
+    }
+
+    private void OnCreatureCurrentHpChanged(int oldHp, int newHp)
+    {
+        Creature? creature = _trackedCreature;
         if (creature == null)
         {
             return;
         }
-        if (!ReferenceEquals(state, _trackedRun)
-            || state.TotalFloor != _trackedFloor
-            || !ReferenceEquals(state.BaseRoom, _trackedBaseRoom))
+        int maxHp = Math.Max(1, creature.MaxHp);
+        if (_applyingManualHp)
         {
-            _trackedRun = state;
-            _trackedFloor = state.TotalFloor;
-            _trackedBaseRoom = state.BaseRoom;
-            _initialFloorHp = creature.CurrentHp;
-            _lastRenderedHp = -1;
-            _lastRenderedMaxHp = -1;
+            _lastTrackedMaxHp = maxHp;
+            _hasManualOverride = _unmodifiedHp >= 0 && newHp != _unmodifiedHp;
+            return;
+        }
+
+        if (_hasManualOverride && _unmodifiedHp >= 0)
+        {
+            bool clampedByMaxHpDrop = _lastTrackedMaxHp > maxHp && oldHp > maxHp && newHp == maxHp;
+            if (clampedByMaxHpDrop)
+            {
+                _unmodifiedHp = Math.Min(_unmodifiedHp, maxHp);
+            }
+            else
+            {
+                int delta = newHp - oldHp;
+                _unmodifiedHp = Math.Clamp(_unmodifiedHp + delta, 0, maxHp);
+            }
+        }
+        else
+        {
+            _unmodifiedHp = newHp;
+        }
+
+        _lastTrackedMaxHp = maxHp;
+        _hasManualOverride = newHp != _unmodifiedHp;
+    }
+
+    private void DetachTrackedCreature()
+    {
+        if (_trackedCreature != null)
+        {
+            try
+            {
+                _trackedCreature.CurrentHpChanged -= OnCreatureCurrentHpChanged;
+            }
+            catch { }
+            _trackedCreature = null;
         }
     }
 
@@ -361,16 +412,17 @@ public sealed class TopBarHpPopup : IDisposable
         ApplyPlayerHp(creature, target);
     }
 
-    private void OnResetInitialHp()
+    private void OnResetOriginalHp()
     {
         Creature? creature = GetPlayerCreature();
-        if (creature == null || _initialFloorHp <= 0)
+        if (creature == null || _unmodifiedHp < 0)
         {
             return;
         }
-        int target = Math.Clamp(_initialFloorHp, 1, Math.Max(1, creature.MaxHp));
+        int target = Math.Clamp(_unmodifiedHp, 1, Math.Max(1, creature.MaxHp));
         if (target == creature.CurrentHp)
         {
+            _hasManualOverride = false;
             return;
         }
         ApplyPlayerHp(creature, target);
@@ -378,15 +430,26 @@ public sealed class TopBarHpPopup : IDisposable
 
     private void ApplyPlayerHp(Creature creature, int targetHp)
     {
+        _applyingManualHp = true;
         try
         {
+            if (_unmodifiedHp < 0)
+            {
+                _unmodifiedHp = creature.CurrentHp;
+                _lastTrackedMaxHp = Math.Max(1, creature.MaxHp);
+            }
             creature.SetCurrentHpInternal(targetHp);
+            _hasManualOverride = creature.CurrentHp != _unmodifiedHp;
             RefreshDynamicContent();
             HpModified?.Invoke();
         }
         catch (Exception e)
         {
             Log.Warn($"adjust HP failed: {e.Message}");
+        }
+        finally
+        {
+            _applyingManualHp = false;
         }
     }
 
@@ -471,16 +534,19 @@ public sealed class TopBarHpPopup : IDisposable
         {
             _lastRenderedHp = creature.CurrentHp;
             _lastRenderedMaxHp = creature.MaxHp;
-            int init = _initialFloorHp > 0 ? Math.Clamp(_initialFloorHp, 1, Math.Max(1, creature.MaxHp)) : creature.CurrentHp;
+            int maxHp = Math.Max(1, creature.MaxHp);
+            int orig = _hasManualOverride && _unmodifiedHp >= 0
+                ? Math.Clamp(_unmodifiedHp, 1, maxHp)
+                : creature.CurrentHp;
             _hpSummaryLabel.Text = zh
-                ? $"HP {creature.CurrentHp} / {creature.MaxHp} · 本层初始 {init}"
-                : $"HP {creature.CurrentHp} / {creature.MaxHp} · Start {init}";
-            _resetBtn.Text = $"↺ {init}";
+                ? $"HP {creature.CurrentHp} / {creature.MaxHp} · 原始 {orig}"
+                : $"HP {creature.CurrentHp} / {creature.MaxHp} · Orig {orig}";
+            _resetBtn.Text = $"↺ {orig}";
             _resetBtn.TooltipText = zh
-                ? $"重置为刚进入本层时的初始 HP ({init}/{creature.MaxHp})"
-                : $"Reset to floor-entry HP ({init}/{creature.MaxHp})";
-            bool atInitial = creature.CurrentHp == init;
-            _resetBtn.AddThemeColorOverride("font_color", atInitial ? Hud.Muted : Hud.Gold);
+                ? $"还原为未被修改的原始 HP ({orig}/{creature.MaxHp})"
+                : $"Restore unmodified HP ({orig}/{creature.MaxHp})";
+            bool atOriginal = creature.CurrentHp == orig;
+            _resetBtn.AddThemeColorOverride("font_color", atOriginal ? Hud.Muted : Hud.Gold);
             _minusBtn.Disabled = creature.CurrentHp <= 1;
             _plusBtn.Disabled = creature.CurrentHp >= creature.MaxHp;
         }
@@ -837,6 +903,7 @@ public sealed class TopBarHpPopup : IDisposable
     public void Dispose()
     {
         DetachHpNode();
+        DetachTrackedCreature();
         try
         {
             if (GodotObject.IsInstanceValid(_layer))
