@@ -151,6 +151,42 @@ public sealed class AdvisorLoop : IDisposable
             _lastHash = 0;
             _nextScan = 0;
         };
+        _hpPopup.RewindAvailabilityQuery = () =>
+        {
+            bool zh = Labels.Chinese;
+            if (FloorHistory.IsRestoring)
+            {
+                return (false, zh ? "正在回到上一层..." : "Rewinding floor...");
+            }
+            if (FloorHistory.TryPeekPreviousFloor(out FloorHistory.FloorSnapshot? prev) && prev != null)
+            {
+                return (true, zh ? $"回到上一层 (第 {prev.DisplayFloor} 层)" : $"Back to Floor {prev.DisplayFloor}");
+            }
+            return (false, zh ? "暂无更早楼层存档" : "No earlier floor saved");
+        };
+        _hpPopup.RewindRequested = () =>
+        {
+            bool zh = Labels.Chinese;
+            if (FloorHistory.IsRestoring)
+            {
+                return (false, zh ? "正在回退中，请稍候" : "Rewind in progress");
+            }
+            if (!FloorHistory.TryPeekPreviousFloor(out _))
+            {
+                return (false, zh ? "暂无更早楼层可回退" : "No previous floor snapshot");
+            }
+            if (_autoPlay.Enabled)
+            {
+                _autoPlay.Enabled = false;
+                _autoPlay.ResetPending();
+                RefreshBackgroundGuard();
+                _settings.RefreshFromConfig();
+            }
+            _hpPopup.Hide();
+            ResetRunState();
+            _ = TriggerFloorRewindAsync();
+            return (true, "");
+        };
         _autoPlay.OnAutoPaused = msg =>
         {
             _autoPlayWarning = msg;
@@ -1811,6 +1847,27 @@ public sealed class AdvisorLoop : IDisposable
             }
         }
         _marks.Set(_shownKind, _shownActions, _shownSelKind, _shownPicked, _shownSelection, ranked, _shownState == ScanState.Auto);
+    }
+
+    private async System.Threading.Tasks.Task TriggerFloorRewindAsync()
+    {
+        try
+        {
+            (bool ok, string err) = await FloorHistory.RestorePreviousFloorAsync();
+            if (!ok && !string.IsNullOrEmpty(err))
+            {
+                _hud.SetStatus((Labels.Chinese ? "回到上一层失败: " : "Floor rewind failed: ") + err);
+            }
+            else
+            {
+                _lastHash = 0;
+                _nextScan = 0;
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Error("TriggerFloorRewindAsync failed: " + e);
+        }
     }
 
     private void SetShowCombatHpLoss(bool enabled)

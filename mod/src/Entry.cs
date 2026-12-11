@@ -83,6 +83,7 @@ public static class Entry
             TryInstallPatch("DrawKnowledgeTracker", () => DrawKnowledgeTracker.Install(h));
             TryInstallPatch("InputLog", () => InputLog.Install(h));
             TryInstallPatch("BackgroundGuard", () => BackgroundGuard.Install(h));
+            TryInstallPatch("FloorHistory", () => FloorHistory.Install(h));
             string drawStatus = DrawKnowledgeTracker.IsFullyInstalled
                 ? $"{DrawKnowledgeTracker.PatchCount} draw knowledge"
                 : $"0/{DrawKnowledgeTracker.ExpectedPatchCount} draw knowledge (DISABLED - KnownDrawPositions masked off)";

@@ -44,6 +44,8 @@ public sealed class TopBarHpPopup : IDisposable
     private int _lastRenderedHp = -1;
     private int _lastRenderedMaxHp = -1;
     private double _feedbackUntilMs;
+    private bool _rewindConfirmPending;
+    private double _rewindConfirmUntilMs;
     private bool _escWasDown;
 
     public bool Visible => _layer.Visible;
@@ -262,6 +264,7 @@ public sealed class TopBarHpPopup : IDisposable
         {
             return;
         }
+        _rewindConfirmPending = false;
         try { NHoverTipSet.Clear(); } catch { }
         RefreshDynamicContent();
         _layer.Visible = true;
@@ -385,13 +388,34 @@ public sealed class TopBarHpPopup : IDisposable
     {
         if (RewindRequested == null)
         {
-            ShowFeedback(Labels.Chinese ? "楼层回退功能将在下一段启用" : "Floor rewind coming in next step", isWarn: true);
+            ShowFeedback(Labels.Chinese ? "楼层回退未就绪" : "Floor rewind unavailable", isWarn: true);
             return;
         }
-        (bool ok, string msg) = RewindRequested();
-        if (!string.IsNullOrEmpty(msg))
+        bool zh = Labels.Chinese;
+        double nowTicks = Time.GetTicksMsec();
+        if (!_rewindConfirmPending || nowTicks > _rewindConfirmUntilMs)
         {
-            ShowFeedback(msg, isWarn: !ok);
+            _rewindConfirmPending = true;
+            _rewindConfirmUntilMs = nowTicks + 2500.0;
+            if (RewindAvailabilityQuery != null)
+            {
+                (bool avail, string label) = RewindAvailabilityQuery();
+                if (!avail)
+                {
+                    _rewindConfirmPending = false;
+                    return;
+                }
+                _prevFloorBtn.Text = zh ? $"确认：{label}？" : $"Confirm: {label}?";
+                _prevFloorBtn.AddThemeColorOverride("font_color", Hud.Gold);
+            }
+            return;
+        }
+
+        _rewindConfirmPending = false;
+        (bool ok, string msg) = RewindRequested();
+        if (!ok && !string.IsNullOrEmpty(msg))
+        {
+            ShowFeedback(msg, isWarn: true);
         }
     }
 
@@ -411,6 +435,12 @@ public sealed class TopBarHpPopup : IDisposable
         {
             _feedbackLabel.Visible = false;
             _panel.ResetSize();
+        }
+        if (_rewindConfirmPending && Time.GetTicksMsec() > _rewindConfirmUntilMs)
+        {
+            _rewindConfirmPending = false;
+            RefreshDynamicContent();
+            return;
         }
         Creature? creature = GetPlayerCreature();
         if (creature == null)
@@ -455,7 +485,11 @@ public sealed class TopBarHpPopup : IDisposable
         if (RewindAvailabilityQuery != null)
         {
             (bool avail, string label) = RewindAvailabilityQuery();
-            _prevFloorBtn.Text = label;
+            if (!_rewindConfirmPending)
+            {
+                _prevFloorBtn.Text = label;
+                _prevFloorBtn.AddThemeColorOverride("font_color", avail ? Hud.Cream : Hud.Muted);
+            }
             _prevFloorBtn.Disabled = !avail;
         }
         else
