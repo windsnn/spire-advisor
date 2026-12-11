@@ -358,6 +358,11 @@ public sealed class SettingsPanel : IDisposable
             v => { _cfg.ShowFitRate = v; NotifyChanged(immediateSave: true); },
             expand: false);
 
+        AddTogglePill(toggleFlow, zh ? "分维度拟合" : "Split Fit (Combat/Macro)",
+            () => _cfg.ShowDetailedFit,
+            v => { _cfg.ShowDetailedFit = v; NotifyChanged(immediateSave: true); },
+            expand: false);
+
         // ---- Feature scopes: highlights & takeover can be limited to combat or to everything else ----
         AddScopeRow(body, zh ? "高亮范围" : "Highlight scope",
             () => _cfg.HighlightMode,

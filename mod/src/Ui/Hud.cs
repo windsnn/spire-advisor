@@ -94,6 +94,7 @@ public sealed class Hud : IDisposable
     private readonly Label _value;
     private readonly Label _hp;
     private readonly Label _fit;
+    private readonly Label _fitMacro;
     private readonly Label _floors;
     private readonly Label _latency;
     private readonly Label _context;
@@ -254,6 +255,9 @@ public sealed class Hud : IDisposable
         _fit = MakeLabel(metrics, "", 15, Cream);
         _fit.MouseFilter = Control.MouseFilterEnum.Pass;
         _fit.Visible = false;
+        _fitMacro = MakeLabel(metrics, "", 15, Cream);
+        _fitMacro.MouseFilter = Control.MouseFilterEnum.Pass;
+        _fitMacro.Visible = false;
         _floors = MakeLabel(metrics, "", 15, Cream);
         _latency = MakeLabel(metrics, "", 13, Muted);
 
@@ -901,7 +905,10 @@ public sealed class Hud : IDisposable
         int? curHp = null,
         int? maxHp = null,
         double? fitRate = null,
-        string? fitTooltip = null)
+        string? fitTooltip = null,
+        double? combatFitRate = null,
+        double? macroFitRate = null,
+        bool detailedFit = false)
     {
         bool zh = SpireAdvisor.Decisions.Labels.Chinese;
         _lastPwin = pwin;
@@ -930,19 +937,66 @@ public sealed class Hud : IDisposable
             _hp.TooltipText = "";
         }
         _floors.Text = floors.HasValue ? (zh ? "剩余 " : "floors ") + floors.Value.ToString("0.0") + (zh ? " 层" : "") : "";
-        if (fitRate.HasValue && double.IsFinite(fitRate.Value))
+        if (detailedFit)
         {
-            double rate = Math.Clamp(fitRate.Value, 0.0, 1.0);
-            _fit.Visible = true;
-            _fit.Text = (zh ? "拟合 " : "Fit ") + (rate * 100.0).ToString("0.0") + "%";
-            _fit.AddThemeColorOverride("font_color", FitColor(rate));
+            bool hasCombat = combatFitRate.HasValue && double.IsFinite(combatFitRate.Value);
+            bool hasMacro = macroFitRate.HasValue && double.IsFinite(macroFitRate.Value);
+            if (hasCombat || hasMacro)
+            {
+                if (hasCombat)
+                {
+                    double cRate = Math.Clamp(combatFitRate!.Value, 0.0, 1.0);
+                    _fit.Visible = true;
+                    _fit.Text = (zh ? "战术 " : "Combat ") + (cRate * 100.0).ToString("0.0") + "%";
+                    _fit.AddThemeColorOverride("font_color", FitColor(cRate));
+                    _fit.TooltipText = fitTooltip ?? "";
+                }
+                else
+                {
+                    _fit.Visible = false;
+                    _fit.Text = "";
+                }
+
+                if (hasMacro)
+                {
+                    double mRate = Math.Clamp(macroFitRate!.Value, 0.0, 1.0);
+                    _fitMacro.Visible = true;
+                    _fitMacro.Text = (zh ? "宏观 " : "Macro ") + (mRate * 100.0).ToString("0.0") + "%";
+                    _fitMacro.AddThemeColorOverride("font_color", FitColor(mRate));
+                    _fitMacro.TooltipText = fitTooltip ?? "";
+                }
+                else
+                {
+                    _fitMacro.Visible = false;
+                    _fitMacro.Text = "";
+                }
+            }
+            else
+            {
+                _fit.Visible = false;
+                _fit.Text = "";
+                _fitMacro.Visible = false;
+                _fitMacro.Text = "";
+            }
         }
         else
         {
-            _fit.Visible = false;
-            _fit.Text = "";
+            _fitMacro.Visible = false;
+            _fitMacro.Text = "";
+            if (fitRate.HasValue && double.IsFinite(fitRate.Value))
+            {
+                double rate = Math.Clamp(fitRate.Value, 0.0, 1.0);
+                _fit.Visible = true;
+                _fit.Text = (zh ? "拟合 " : "Fit ") + (rate * 100.0).ToString("0.0") + "%";
+                _fit.AddThemeColorOverride("font_color", FitColor(rate));
+                _fit.TooltipText = fitTooltip ?? "";
+            }
+            else
+            {
+                _fit.Visible = false;
+                _fit.Text = "";
+            }
         }
-        _fit.TooltipText = fitTooltip ?? "";
         _latency.Text = ms.HasValue ? ms.Value.ToString("0") + " ms" : "";
         UpdateMiniWinLabel();
     }

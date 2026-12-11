@@ -49,6 +49,7 @@ public sealed class FitTracker
         public double Weight;
         public int Floor;
         public string Kind = "";
+        public bool IsCombat;
         public string Chosen = "";
         public string Top = "";
         public double TopProb;
@@ -113,6 +114,126 @@ public sealed class FitTracker
         }
     }
 
+    /// <summary>Combat tactical decisions (card plays, potions, end turn).</summary>
+    public int CombatCount
+    {
+        get
+        {
+            lock (_lock)
+            {
+                int n = 0;
+                foreach (Entry e in _entries.Values)
+                {
+                    if (e.IsCombat)
+                    {
+                        n++;
+                    }
+                }
+                return n;
+            }
+        }
+    }
+
+    public int CombatPerfect
+    {
+        get
+        {
+            lock (_lock)
+            {
+                int n = 0;
+                foreach (Entry e in _entries.Values)
+                {
+                    if (e.IsCombat && e.Score >= 0.999)
+                    {
+                        n++;
+                    }
+                }
+                return n;
+            }
+        }
+    }
+
+    public double? CombatSyncRate
+    {
+        get
+        {
+            lock (_lock)
+            {
+                double sum = 0.0;
+                double wsum = 0.0;
+                foreach (Entry e in _entries.Values)
+                {
+                    if (e.IsCombat)
+                    {
+                        sum += e.Weight * e.Score;
+                        wsum += e.Weight;
+                    }
+                }
+                return wsum > 0.0 ? sum / wsum : (double?)null;
+            }
+        }
+    }
+
+    /// <summary>Macro / deckbuilding / pathing decisions (rewards, shop, cards, map, rest, events).</summary>
+    public int MacroCount
+    {
+        get
+        {
+            lock (_lock)
+            {
+                int n = 0;
+                foreach (Entry e in _entries.Values)
+                {
+                    if (!e.IsCombat)
+                    {
+                        n++;
+                    }
+                }
+                return n;
+            }
+        }
+    }
+
+    public int MacroPerfect
+    {
+        get
+        {
+            lock (_lock)
+            {
+                int n = 0;
+                foreach (Entry e in _entries.Values)
+                {
+                    if (!e.IsCombat && e.Score >= 0.999)
+                    {
+                        n++;
+                    }
+                }
+                return n;
+            }
+        }
+    }
+
+    public double? MacroSyncRate
+    {
+        get
+        {
+            lock (_lock)
+            {
+                double sum = 0.0;
+                double wsum = 0.0;
+                foreach (Entry e in _entries.Values)
+                {
+                    if (!e.IsCombat)
+                    {
+                        sum += e.Weight * e.Score;
+                        wsum += e.Weight;
+                    }
+                }
+                return wsum > 0.0 ? sum / wsum : (double?)null;
+            }
+        }
+    }
+
     /// <summary>Up to three lowest-scoring decision points, worst first.</summary>
     public IReadOnlyList<WorstStep> Worst
     {
@@ -163,7 +284,8 @@ public sealed class FitTracker
         string chosenLabel,
         double chosenProb,
         string topLabel,
-        double topProb)
+        double topProb,
+        bool isCombat = false)
     {
         if (string.IsNullOrEmpty(key))
         {
@@ -172,12 +294,16 @@ public sealed class FitTracker
         double s = double.IsFinite(score) ? Math.Clamp(score, 0.0, 1.0) : 0.0;
         double h = double.IsFinite(entropyNorm) ? Math.Clamp(entropyNorm, 0.0, 1.0) : 0.0;
 
+        // Weight reflects certainty: when entropy is low (AI has a sharp, confident policy),
+        // decisions carry high diagnostic value (weight -> 1.0). When entropy is near 1.0 (AI is uncertain
+        // and uniform), weight drops towards MinWeight so coin-flip steps don't skew the metric.
         Entry entry = new Entry
         {
             Score = s,
-            Weight = MinWeight + (1.0 - MinWeight) * h,
+            Weight = MinWeight + (1.0 - MinWeight) * (1.0 - h),
             Floor = floor,
             Kind = kind ?? "",
+            IsCombat = isCombat,
             Chosen = chosenLabel ?? "",
             ChosenProb = double.IsFinite(chosenProb) ? Math.Clamp(chosenProb, 0.0, 1.0) : 0.0,
             Top = topLabel ?? "",
