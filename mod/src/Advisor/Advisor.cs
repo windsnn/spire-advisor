@@ -1672,8 +1672,15 @@ public sealed class AdvisorLoop : IDisposable
             _runPwin = pwin;
             _topBarWinRate.SetWinRate(_runPwin);
         }
+        int? curHp = null;
+        int? maxHp = null;
+        if (inCombat && TryGetPlayerHp(out int ch, out int mh))
+        {
+            curHp = ch;
+            maxHp = mh;
+        }
         _hud.SetMetrics(pwin, Num(reply["value"]), inCombat ? Num(reply["hp_pred"]) : null, Num(reply["floors_pred"]),
-            Num(reply["infer_ms"]) + _encodeMs);
+            Num(reply["infer_ms"]) + _encodeMs, curHp, maxHp);
         JsonArray acts = (JsonArray)reply["actions"]!;
         // Collapse identical actions (e.g. duplicate cards in hand) while STRICTLY preserving the server's
         // single-action policy order (firstOrder) so HUD Top-1, gold highlight, F9 AssistTop, and F10 AutoPlay
@@ -1780,6 +1787,24 @@ public sealed class AdvisorLoop : IDisposable
             }
         }
         _marks.Set(_shownKind, _shownActions, _shownSelKind, _shownPicked, _shownSelection, ranked, _shownState == ScanState.Auto);
+    }
+
+    private static bool TryGetPlayerHp(out int curHp, out int maxHp)
+    {
+        curHp = 0;
+        maxHp = 0;
+        try
+        {
+            RunState? run = RunManager.Instance?.DebugOnlyGetState();
+            if (run != null && run.Players.Count > 0 && run.Players[0]?.Creature != null)
+            {
+                curHp = run.Players[0].Creature.CurrentHp;
+                maxHp = run.Players[0].Creature.MaxHp;
+                return maxHp > 0;
+            }
+        }
+        catch { }
+        return false;
     }
 
     private static double? Num(JsonNode? n) => n == null || n.GetValueKind() == System.Text.Json.JsonValueKind.Null ? null : (double)n;

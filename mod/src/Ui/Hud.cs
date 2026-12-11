@@ -212,6 +212,7 @@ public sealed class Hud : IDisposable
         _win = MakeLabel(metrics, "", 18, Cream, bold: true);
         _value = MakeLabel(metrics, "", 15, Cream);
         _hp = MakeLabel(metrics, "", 15, Cream);
+        _hp.MouseFilter = Control.MouseFilterEnum.Pass;
         _floors = MakeLabel(metrics, "", 15, Cream);
         _latency = MakeLabel(metrics, "", 13, Muted);
 
@@ -687,6 +688,35 @@ public sealed class Hud : IDisposable
 
     public static Color WinColor(double p) => p >= 0.6 ? Good : p >= 0.3 ? Mid : Bad;
 
+    public static bool TryComputeCombatHpDelta(double? hpPred, int? curHp, int? maxHp, out int delta, out int predEndHp, out double ratio)
+    {
+        delta = 0;
+        predEndHp = 0;
+        ratio = 0.0;
+        if (!hpPred.HasValue || !double.IsFinite(hpPred.Value) || !curHp.HasValue || !maxHp.HasValue || maxHp.Value <= 0)
+        {
+            return false;
+        }
+        ratio = Math.Clamp(hpPred.Value, 0.0, 1.0);
+        predEndHp = Math.Clamp((int)Math.Round(ratio * maxHp.Value, MidpointRounding.AwayFromZero), 0, maxHp.Value);
+        delta = predEndHp - curHp.Value;
+        return true;
+    }
+
+    public static Color HpDeltaColor(int delta, int? curHp)
+    {
+        if (delta >= 0)
+        {
+            return Good;
+        }
+        int loss = -delta;
+        if (loss >= 15 || (curHp.HasValue && curHp.Value > 0 && loss * 4 >= curHp.Value))
+        {
+            return Bad;
+        }
+        return Mid;
+    }
+
     private void UpdateMiniWinLabel()
     {
         bool zh = SpireAdvisor.Decisions.Labels.Chinese;
@@ -696,15 +726,34 @@ public sealed class Hud : IDisposable
         _miniWin.AddThemeColorOverride("font_color", _lastPwin.HasValue ? WinColor(_lastPwin.Value) : Muted);
     }
 
-    public void SetMetrics(double? pwin, double? value, double? hp, double? floors, double? ms)
+    public void SetMetrics(double? pwin, double? value, double? hpPred, double? floors, double? ms, int? curHp = null, int? maxHp = null)
     {
         bool zh = SpireAdvisor.Decisions.Labels.Chinese;
         _lastPwin = pwin;
         _win.Text = pwin.HasValue ? (zh ? "胜率 " : "P(win) ") + (pwin.Value * 100).ToString("0.0") + "%" : (zh ? "胜率 —" : "P(win) —");
         _win.AddThemeColorOverride("font_color", pwin.HasValue ? WinColor(pwin.Value) : Muted);
         _value.Text = value.HasValue ? "V " + value.Value.ToString("0.000") : "";
-        _hp.Visible = hp.HasValue;
-        _hp.Text = hp.HasValue ? (zh ? "战后HP " : "HP after ") + (hp.Value * 100).ToString("0") + "%" : "";
+        _hp.Visible = hpPred.HasValue;
+        if (TryComputeCombatHpDelta(hpPred, curHp, maxHp, out int delta, out int predEndHp, out double ratio))
+        {
+            string sign = delta > 0 ? "+" + delta : delta.ToString();
+            _hp.Text = (zh ? "预计战损 " : "Est. ΔHP ") + sign;
+            _hp.AddThemeColorOverride("font_color", HpDeltaColor(delta, curHp));
+            _hp.TooltipText = zh
+                ? $"预计战后 HP: {predEndHp}/{maxHp} ({ratio * 100:0}%)\n当前 HP: {curHp}/{maxHp}"
+                : $"Est. post-combat HP: {predEndHp}/{maxHp} ({ratio * 100:0}%)\nCurrent HP: {curHp}/{maxHp}";
+        }
+        else if (hpPred.HasValue)
+        {
+            _hp.Text = (zh ? "战后HP " : "HP after ") + (hpPred.Value * 100).ToString("0") + "%";
+            _hp.AddThemeColorOverride("font_color", Cream);
+            _hp.TooltipText = "";
+        }
+        else
+        {
+            _hp.Text = "";
+            _hp.TooltipText = "";
+        }
         _floors.Text = floors.HasValue ? (zh ? "剩余 " : "floors ") + floors.Value.ToString("0.0") + (zh ? " 层" : "") : "";
         _latency.Text = ms.HasValue ? ms.Value.ToString("0") + " ms" : "";
         UpdateMiniWinLabel();
