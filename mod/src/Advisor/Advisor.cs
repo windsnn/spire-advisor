@@ -77,6 +77,8 @@ public sealed class AdvisorLoop : IDisposable
     private readonly List<string> _shownLabels = new List<string>();
     private DecisionKind _shownKind;
     private ScanState _shownState;
+    // Whether the shown decision belongs to combat (a COMBAT frame, or a card pick raised inside a combat).
+    private bool _shownInCombat;
     private string _contextLine = "";
     private JsonObject? _reply;
     private double? _runPwin;
@@ -289,6 +291,7 @@ public sealed class AdvisorLoop : IDisposable
         {
             _autoPlay.ApplyConfig(_cfg);
             _marks.Enabled = _cfg.HighlightEnabled;
+            _marks.Clear();
             _topBarWinRate.Enabled = _cfg.ShowTopbarWinrate;
             _topBarWinRate.ShowHpLoss = _cfg.ShowCombatHpLoss;
             _topBarWinRate.Sync(IsInSoloRun());
@@ -1118,6 +1121,7 @@ public sealed class AdvisorLoop : IDisposable
         _shownActions.Clear();
         _shownLabels.Clear();
         _shownPicked.Clear();
+        _shownInCombat = false;
         _shownSelection = null;
         _shownAutoIndex = -1;
         _ranked.Clear();
@@ -1156,6 +1160,7 @@ public sealed class AdvisorLoop : IDisposable
         {
             ResetRunState();
             _shownState = r.State;
+            _shownKind = DecisionKind.None;
             if (r.State == ScanState.Multiplayer)
             {
                 _hud.SetStatus(Labels.Chinese ? "多人对局：暂不支持" : "multiplayer run: not supported");
@@ -1234,6 +1239,7 @@ public sealed class AdvisorLoop : IDisposable
         }
         _shownState = r.State;
         _shownKind = d.Kind;
+        _shownInCombat = IsCombatDecision(d);
         _shownMapPeek = isMapPeek;
         _shownActions.Clear();
         _shownActions.AddRange(d.Actions);
@@ -2279,6 +2285,10 @@ public sealed class AdvisorLoop : IDisposable
         {
             return AutoplayStatus.PausedMismatch;
         }
+        if (!_autoPlay.CoversCurrentPhase)
+        {
+            return AutoplayStatus.Standby;
+        }
         if (_settings.Visible || _modelSwitching)
         {
             return AutoplayStatus.PausedBusy;
@@ -2484,14 +2494,46 @@ public sealed class AdvisorLoop : IDisposable
         {
             return;
         }
+        if (!HighlightCovers(_shownInCombat))
+        {
+            _nextResolve = now + 400;
+            _marks.Clear();
+            return;
+        }
         _nextResolve = now + 400;
         _marks.Set(_shownKind, _shownActions, _shownSelKind, _shownPicked, _shownSelection, _ranked, _shownState == ScanState.Auto);
     }
+
+    /// <summary>
+    /// Scope gate of the on-screen highlights: <see cref="Config.ScopeCombat"/> marks only combat decisions,
+    /// <see cref="Config.ScopeOutside"/> everything but combat, <see cref="Config.ScopeAll"/> both.
+    /// (The F6 hotkey / "highlight_enabled" switch stays the master on/off.)
+    /// </summary>
+    private bool HighlightCovers(bool inCombat) => _cfg.HighlightMode switch
+    {
+        Config.ScopeCombat => inCombat,
+        Config.ScopeOutside => !inCombat,
+        _ => true,
+    };
+
+    /// <summary>A decision raised inside combat: a COMBAT frame, or a card pick whose combat flag is set.</summary>
+    private static bool IsCombatDecision(Decision d) =>
+        d.Kind == DecisionKind.Combat || (d.Context is CardSelectContext cs && cs.InCombat);
 
     private void MarkOnGameUi(IReadOnlyList<(HudRow row, int count, int first, int firstOrder)> merged)
     {
         if (_settings.Visible || _lastMarked == _serial)
         {
+            return;
+        }
+        if (!HighlightCovers(_shownInCombat))
+        {
+            if (_lastMarked >= 0)
+            {
+                _marks.Clear();
+            }
+            _lastMarked = _serial;
+            _ranked.Clear();
             return;
         }
         _lastMarked = _serial;

@@ -187,8 +187,10 @@ Most timing & behavior settings can be adjusted live in-game via **`F11`** (or t
 | `hud_scale` / `hud_x` / `hud_y` / `start_visible` / `start_detailed` / `hud_collapsed` | `1.0` / `-1` / `132` / `true` / `false` / `false` | HUD scale (`0.65–1.80`), position, and initial / collapsed mini-pill state |
 | `highlight_key` / `detail_key` / `toggle_key` / `assist_key` / `autoplay_key` / `settings_key` | `F6` / `F7` / `F8` / `F9` / `F10` / `F11` | Hotkeys (Godot `Key` names) |
 | `highlight_enabled` / `highlight_top_k` | `true` / `3` | On-screen UI highlight toggle & count |
+| `highlight_mode` | `"ALL"` | Highlight scope: `"ALL"` (combat + everything else), `"COMBAT"` (combat only), `"OUTSIDE"` (map / rewards / shop / events / rest only) |
 | `assist_click_enabled` | `false` | Opt-in gate for `F9` single-step assist click |
 | `autoplay_enabled` | `false` | Start with auto-play enabled (`F10` toggles live) |
+| `autoplay_mode` | `"ALL"` | Takeover scope: `"ALL"` (whole run), `"COMBAT"` (fights only), `"OUTSIDE"` (everything but combat, including auto-restart & main-menu driving) |
 | `autoplay_auto_restart` | `false` | Automatically start next solo run after Game Over (resumes saved runs safely) |
 | `autoplay_game_mode` | `"AUTO"` | Target game mode for `autoplay_auto_restart` (`"AUTO"` follows last played run, including Dread & rotating Dread; or pin `"STANDARD"` / `"DREAD"`) |
 | `autoplay_character` / `autoplay_ascension` | `"AUTO"` / `-1` | Target character & ascension for `autoplay_auto_restart` (`"AUTO"` / `-1` follows last played run; or pin e.g. `"SILENT"` / `10`) |

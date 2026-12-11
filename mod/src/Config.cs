@@ -54,6 +54,15 @@ public sealed class CustomSpeedPreset
 /// </summary>
 public sealed class Config
 {
+    /// <summary>Takeover / highlight scope covering the whole run (combat and everything else).</summary>
+    public const string ScopeAll = "ALL";
+
+    /// <summary>Scope covering combat decisions only (playing cards, potions, ending the turn).</summary>
+    public const string ScopeCombat = "COMBAT";
+
+    /// <summary>Scope covering every decision except combat (map, rewards, shop, events, rest, card picks outside combat).</summary>
+    public const string ScopeOutside = "OUTSIDE";
+
     [JsonPropertyName("server_host")] public string ServerHost { get; set; } = "127.0.0.1";
     [JsonPropertyName("server_port")] public int ServerPort { get; set; } = 47800;
     [JsonPropertyName("auto_manage_server")] public bool AutoManageServer { get; set; } = true;
@@ -76,12 +85,18 @@ public sealed class Config
     [JsonPropertyName("settings_key")] public string SettingsKey { get; set; } = "F11";
 
     // ---- In-Game Highlight & Single-Step Assist ----
+    // Scope of the on-screen action highlights (the F6 hotkey / "highlight_enabled" still switches them on & off):
+    //   "ALL" = combat + everywhere else, "COMBAT" = combat screens only, "OUTSIDE" = everything but combat.
     [JsonPropertyName("highlight_enabled")] public bool HighlightEnabled { get; set; } = true;
+    [JsonPropertyName("highlight_mode")] public string HighlightMode { get; set; } = ScopeAll;
     [JsonPropertyName("highlight_top_k")] public int HighlightTopK { get; set; } = 3;
     [JsonPropertyName("assist_click_enabled")] public bool AssistClickEnabled { get; set; } = false;
 
     // ---- Watchable Auto-Play (ALL OFF by default; press F10 in-game to toggle) ----
+    // Takeover scope: "ALL" = whole run, "COMBAT" = combat only, "OUTSIDE" = everything but combat
+    // (map, rewards, shop, events, rest, and the auto-restart / main-menu driving that starts runs).
     [JsonPropertyName("autoplay_enabled")] public bool AutoplayEnabled { get; set; } = false;
+    [JsonPropertyName("autoplay_mode")] public string AutoplayMode { get; set; } = ScopeAll;
     [JsonPropertyName("autoplay_auto_restart")] public bool AutoplayAutoRestart { get; set; } = false;
     [JsonPropertyName("autoplay_game_mode")] public string AutoplayGameMode { get; set; } = "AUTO";
     [JsonPropertyName("autoplay_character")] public string AutoplayCharacter { get; set; } = "AUTO";
@@ -135,6 +150,21 @@ public sealed class Config
             return "en";
         }
         return "auto";
+    }
+
+    public static string NormalizeScope(string? scope)
+    {
+        if (string.IsNullOrWhiteSpace(scope))
+        {
+            return ScopeAll;
+        }
+        return scope.Trim().ToUpperInvariant() switch
+        {
+            "ALL" or "FULL" or "BOTH" => ScopeAll,
+            "COMBAT" or "COMBAT_ONLY" => ScopeCombat,
+            "OUTSIDE" or "NONCOMBAT" or "OUT_OF_COMBAT" => ScopeOutside,
+            _ => ScopeAll,
+        };
     }
 
     public static string NormalizeAutoplayGameMode(string? mode)
@@ -240,6 +270,8 @@ public sealed class Config
             TopP = 1.0f;
         }
         HighlightTopK = Math.Clamp(HighlightTopK, 0, 16);
+        HighlightMode = NormalizeScope(HighlightMode);
+        AutoplayMode = NormalizeScope(AutoplayMode);
         AutoplayGameMode = NormalizeAutoplayGameMode(AutoplayGameMode);
         AutoplayCharacter = string.IsNullOrWhiteSpace(AutoplayCharacter) ? "AUTO" : AutoplayCharacter.Trim().ToUpperInvariant();
         AutoplayAscension = Math.Clamp(AutoplayAscension, -1, 10);
@@ -283,12 +315,14 @@ public sealed class Config
         HudCollapsed = d.HudCollapsed;
         ScanIntervalMs = d.ScanIntervalMs;
         HighlightEnabled = d.HighlightEnabled;
+        HighlightMode = d.HighlightMode;
         HighlightTopK = d.HighlightTopK;
         AssistClickEnabled = d.AssistClickEnabled;
         ShowTopbarWinrate = d.ShowTopbarWinrate;
         ShowCombatHpLoss = d.ShowCombatHpLoss;
         ShowFitRate = d.ShowFitRate;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
+        AutoplayMode = d.AutoplayMode;
         AutoplayGameMode = d.AutoplayGameMode;
         AutoplayCharacter = d.AutoplayCharacter;
         AutoplayAscension = d.AutoplayAscension;

@@ -358,6 +358,15 @@ public sealed class SettingsPanel : IDisposable
             v => { _cfg.ShowFitRate = v; NotifyChanged(immediateSave: true); },
             expand: false);
 
+        // ---- Feature scopes: highlights & takeover can be limited to combat or to everything else ----
+        AddScopeRow(body, zh ? "高亮范围" : "Highlight scope",
+            () => _cfg.HighlightMode,
+            v => { _cfg.HighlightMode = v; NotifyChanged(immediateSave: true); });
+
+        AddScopeRow(body, zh ? "接管范围" : "Auto-Play scope",
+            () => _cfg.AutoplayMode,
+            v => { _cfg.AutoplayMode = v; NotifyChanged(immediateSave: true); });
+
         if (_server != null)
         {
             HFlowContainer srvRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
@@ -1082,6 +1091,28 @@ public sealed class SettingsPanel : IDisposable
             RefreshFromConfig();
         };
         _refreshers.Add(Sync);
+    }
+
+    private void AddScopeRow(Control parent, string label, Func<string> getter, Action<string> setter)
+    {
+        bool zh = Labels.Chinese;
+        HFlowContainer row = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        row.AddThemeConstantOverride("h_separation", (int)(6 * _scale));
+        row.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
+        parent.AddChild(row);
+
+        Label title = MakeLabel(row, label + ":", 12, Hud.Muted);
+        title.CustomMinimumSize = new Vector2(78 * _scale, 0);
+
+        AddChoicePill(row, zh ? "全程" : "All",
+            () => Config.NormalizeScope(getter()) == Config.ScopeAll,
+            () => setter(Config.ScopeAll));
+        AddChoicePill(row, zh ? "战斗" : "Combat",
+            () => Config.NormalizeScope(getter()) == Config.ScopeCombat,
+            () => setter(Config.ScopeCombat));
+        AddChoicePill(row, zh ? "局外" : "Outside",
+            () => Config.NormalizeScope(getter()) == Config.ScopeOutside,
+            () => setter(Config.ScopeOutside));
     }
 
     private void AddScaleRow(Control parent, string label)

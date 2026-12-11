@@ -3,6 +3,7 @@ using System.Linq;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Godot;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Characters;
 using MegaCrit.Sts2.Core.Nodes;
@@ -38,6 +39,12 @@ public sealed class AutoPlay
 {
     public bool Enabled { get; set; }
     public bool AutoRestart { get; set; }
+
+    /// <summary>
+    /// Which phase the takeover applies to: <see cref="Config.ScopeAll"/> (whole run),
+    /// <see cref="Config.ScopeCombat"/> (combat only) or <see cref="Config.ScopeOutside"/> (everything but combat).
+    /// </summary>
+    public string Mode { get; set; } = Config.ScopeAll;
     public string RestartGameMode { get; set; } = "AUTO";
     public string Character { get; set; } = "AUTO";
     public int Ascension { get; set; } = -1;
@@ -94,6 +101,20 @@ public sealed class AutoPlay
 
     public bool IsRestarting => _restarting;
 
+    /// <summary>Whether the takeover scope covers the current phase (combat vs. everywhere else).</summary>
+    public bool CoversCurrentPhase => Covers(IsInCombatNow());
+
+    /// <summary>Combat is in progress: the same signal the scanner uses to build a COMBAT decision.</summary>
+    public static bool IsInCombatNow() => CombatManager.Instance?.IsInProgress == true;
+
+    /// <summary>Scope test shared by the takeover gate and the HUD badge.</summary>
+    public bool Covers(bool inCombat) => Mode switch
+    {
+        Config.ScopeCombat => inCombat,
+        Config.ScopeOutside => !inCombat,
+        _ => true,
+    };
+
     public AutoPlay(Config cfg)
     {
         Enabled = cfg.AutoplayEnabled;
@@ -105,6 +126,7 @@ public sealed class AutoPlay
     {
         bool prevAutoRestart = AutoRestart;
         AutoRestart = cfg.AutoplayAutoRestart;
+        Mode = Config.NormalizeScope(cfg.AutoplayMode);
         if (!prevAutoRestart && AutoRestart)
         {
             _handledGameOverRun = null;
@@ -181,6 +203,18 @@ public sealed class AutoPlay
             ResetPending();
             _hasMousePos = false;
             _lastClearedHoverControl = null;
+            return;
+        }
+        // Scope gate: outside the configured phase (combat-only takeover between fights, or vice versa)
+        // the driver stays completely passive, so the player keeps playing those stretches by hand.
+        if (!CoversCurrentPhase)
+        {
+            _pendingSig = 0;
+            _awaitingExecOutcome = false;
+            _lastAttemptCountedFailure = false;
+            _menuSeenMs = -1;
+            _simpleCardsViewSeenMs = -1;
+            _gameOverSeenMs = -1;
             return;
         }
         if (paused)

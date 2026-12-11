@@ -22,6 +22,9 @@ public enum AutoplayStatus
     Running,
     PausedMismatch,
     PausedBusy,
+
+    /// <summary>Enabled, but the takeover scope does not cover the current phase (e.g. combat-only between fights).</summary>
+    Standby,
 }
 
 /// <summary>
@@ -474,6 +477,18 @@ public sealed class Hud : IDisposable
                 tooltip = zh
                     ? $"已开启接管，正在等待设置关闭或模型切换完成；点击或按 {_autoplayKey} 关闭"
                     : $"Auto-Play on hold while Settings is open or model is switching; click or press {_autoplayKey} to disable";
+                fontColor = Mid;
+                normalStyle = _autoPauseNormal;
+                hoverStyle = _autoPauseHover;
+                panelBorder = new Color(Mid, 0.90f);
+                break;
+
+            case AutoplayStatus.Standby:
+                fullText = zh ? "◐ 待命" : "◐ STANDBY";
+                miniText = zh ? "◐ 待命" : "◐ STANDBY";
+                tooltip = zh
+                    ? $"已开启接管，但当前阶段不在接管范围内（设置中可改为全程 / 战斗 / 局外）；点击或按 {_autoplayKey} 关闭"
+                    : $"Auto-Play is armed but the current phase is outside its scope (set it to All / Combat / Outside); click or press {_autoplayKey} to disable";
                 fontColor = Mid;
                 normalStyle = _autoPauseNormal;
                 hoverStyle = _autoPauseHover;
