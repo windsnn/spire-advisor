@@ -482,6 +482,7 @@ public sealed class AutoPlay
         _lastHumanMouseMoveMs = -10000;
         _lastClearedHoverControl = null;
         Log.Info($"autoplay click: {d.Kind}{(isAuto ? "/auto" : "")} -> {_plannedLabel}");
+        loop.NoteAiAction();
         Assist.Apply(d, targetRow);
         loop.RequestImmediateScan();
     }

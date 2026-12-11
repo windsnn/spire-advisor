@@ -91,6 +91,8 @@ public sealed class AdvisorLoop : IDisposable
     private bool _askedOpen;
     private ulong _askedHash;
     private int _askedStep = -1;
+    private int _askedFloor;
+    private bool _askedByAi;
     private int _prevAction = -1;
     private int _prevStepId = -1;
     private bool _shownMapPeek;
@@ -99,6 +101,64 @@ public sealed class AdvisorLoop : IDisposable
     private string _lastError = "";
     private string _serverError = "";
     private string _autoPlayWarning = "";
+    private string _fitTipCache = "";
+    private string _fitTipKey = "";
+
+    /// <summary>Agreement between the player's own choices and the model's policy, accumulated for this run.</summary>
+    private readonly FitTracker _fit = new FitTracker();
+
+    /// <summary>Multi-pick accumulator for the card-select prompt currently open (one entry per prompt, not per pick).</summary>
+    private FitAccum? _fitAccum;
+
+    /// <summary>Accumulator for a free-take list screen (reward / shop shelf / treasure relic), one entry per screen.</summary>
+    private FitSet? _fitSet;
+
+    /// <summary>A takeable list screen: the values frozen when it was first acted on, plus what was taken since.</summary>
+    private sealed class FitSet
+    {
+        public string Key = "";
+        public string Kind = "";
+        public string KindLabel = "";
+        public int Floor;
+        public double EntropyNorm;
+
+        /// <summary>True for a free-take list (reward) scored as one collected/total entry; false for a shop shelf
+        /// whose purchases are each committed on their own against the frozen table.</summary>
+        public bool Collect = true;
+
+        public readonly Dictionary<string, double> Offered = new Dictionary<string, double>(StringComparer.Ordinal);
+        public readonly List<string> Taken = new List<string>(8);
+    }
+
+    /// <summary>The scanner episode this statistic belongs to (changes whenever the game swaps out the RunState).</summary>
+    private int _fitEpisode = -1;
+
+    /// <summary>Highest floor seen, so moving backwards can drop the abandoned future.</summary>
+    private int _lastFitFloor;
+
+    /// <summary>Picks of one card-select prompt, scored as a SET against the first snapshot so the pick order never
+    /// matters and the shrinking candidate list cannot make the last pick look like a free 100%.</summary>
+    private sealed class FitAccum
+    {
+        public string Key = "";
+        public int Floor;
+        public string Kind = "";
+        public double ChosenMass;
+        public double EntropyNorm;
+        public readonly List<string> Chosen = new List<string>(4);
+
+        /// <summary>Frozen probability of every candidate at the FIRST pick, keyed by option ordinal.</summary>
+        public readonly Dictionary<int, double> Offered = new Dictionary<int, double>();
+
+        /// <summary>Label per ordinal, for the tooltip.</summary>
+        public readonly Dictionary<int, string> Labels = new Dictionary<int, string>();
+
+        /// <summary>Copies available per ordinal (a merged pile option can be picked more than once).</summary>
+        public readonly Dictionary<int, int> Copies = new Dictionary<int, int>();
+
+        /// <summary>Picks taken per ordinal.</summary>
+        public readonly Dictionary<int, int> Picked = new Dictionary<int, int>();
+    }
 
     /// <summary>The current ASK decision with its reply, for assist / auto-play (null otherwise).</summary>
     public Decision? AskDecision { get; private set; }
@@ -180,6 +240,7 @@ public sealed class AdvisorLoop : IDisposable
                 _autoPlay.ResetPending();
                 RefreshBackgroundGuard();
                 _settings.RefreshFromConfig();
+                SyncAutoplayBadge();
             }
             _hpPopup.Hide();
             ResetRunState();
@@ -191,6 +252,7 @@ public sealed class AdvisorLoop : IDisposable
             _autoPlayWarning = msg;
             RefreshBackgroundGuard();
             _settings.RefreshFromConfig();
+            SyncAutoplayBadge();
             ConnectionStatus(null);
             Render();
         };
@@ -212,7 +274,7 @@ public sealed class AdvisorLoop : IDisposable
         bool reopenSettings)
     {
         _hud = new Hud(_root, _cfg.HudScale, hudPos, hudVisible, hudDetailed, hudCollapsed);
-        _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey);
+        _hud.SetKeysHint(_cfg.DetailKey, _cfg.ToggleKey, _cfg.SettingsKey, _cfg.AutoplayKey);
         _marks = new Highlighter(_root, _cfg.HudScale) { Enabled = _cfg.HighlightEnabled };
         _settings = new SettingsPanel(
             _root,
@@ -220,21 +282,7 @@ public sealed class AdvisorLoop : IDisposable
             _configPath,
             _cfg.HudScale,
             () => _autoPlay.Enabled,
-            en =>
-            {
-                if (_autoPlay.Enabled != en)
-                {
-                    _autoPlay.Enabled = en;
-                    _autoPlay.ResetPending();
-                    _autoPlayWarning = "";
-                    _autoPlayMismatchPaused = en && IsSevereCharacterMismatch();
-                    RefreshBackgroundGuard();
-                    Log.Info("settings auto-play -> " + (en ? "ON" : "OFF") + (_autoPlayMismatchPaused ? " (paused: mismatch)" : ""));
-                    UpdateHeaderModel();
-                    UpdateMismatchWarning();
-                    ConnectionStatus(null);
-                }
-            },
+            en => SetAutoplayEnabled(en, "settings"),
             _server,
             initialPosition: settingsPos);
         _settings.Changed = () =>
@@ -246,6 +294,7 @@ public sealed class AdvisorLoop : IDisposable
             _topBarWinRate.Sync(IsInSoloRun());
             _lastMarked = -1;
             RefreshBackgroundGuard();
+            SyncAutoplayBadge();
             Render();
         };
         _settings.UiRebuildRequested = () => _pendingUiRebuild = true;
@@ -253,9 +302,11 @@ public sealed class AdvisorLoop : IDisposable
         {
             _lastMarked = -1;
             _nextScan = 0;
+            SyncAutoplayBadge();
         };
         _settings.SelectModelRequested = RequestSelectModel;
         _settings.RefreshModelsRequested = () => RequestListModels(refresh: true);
+        _hud.AutoplayToggled = () => SetAutoplayEnabled(!_autoPlay.Enabled, "hud");
         _hud.OpenSettings = () => _settings.Toggle();
         _hud.DetailToggled = () => Render();
         _hud.CollapsedChanged = collapsed =>
@@ -270,6 +321,7 @@ public sealed class AdvisorLoop : IDisposable
             try { _cfg.Save(_configPath); } catch { }
         };
         SyncSettingsModelState();
+        SyncAutoplayBadge();
         if (reopenSettings)
         {
             _settings.Show();
@@ -437,6 +489,7 @@ public sealed class AdvisorLoop : IDisposable
                 UpdateMismatchWarning();
                 ConnectionStatus(null);
             }
+            SyncAutoplayBadge();
             _autoPlay.Tick(this, now, paused: _settings.Visible || mismatchPaused || _modelSwitching);
             if (didStep)
             {
@@ -1016,15 +1069,7 @@ public sealed class AdvisorLoop : IDisposable
         }
         if (ap && !_autoplayDown)
         {
-            _autoPlay.Enabled = !_autoPlay.Enabled;
-            _autoPlay.ResetPending();
-            _autoPlayWarning = "";
-            _autoPlayMismatchPaused = _autoPlay.Enabled && IsSevereCharacterMismatch();
-            RefreshBackgroundGuard();
-            Log.Info("hotkey auto-play -> " + (_autoPlay.Enabled ? "ON" : "OFF") + (_autoPlayMismatchPaused ? " (paused: mismatch)" : ""));
-            _settings.RefreshFromConfig();
-            ConnectionStatus(null);
-            Render();
+            SetAutoplayEnabled(!_autoPlay.Enabled, "hotkey");
         }
         if (st && !_settingsDown)
         {
@@ -1056,6 +1101,7 @@ public sealed class AdvisorLoop : IDisposable
         {
             return false;
         }
+        NoteAiAction();
         Assist(d, row);
         return true;
     }
@@ -1093,6 +1139,10 @@ public sealed class AdvisorLoop : IDisposable
         _liveFrameCharacter = "";
         _rfMismatchStreak = 0;
         _lastMismatchRf = 0;
+        _askedFloor = 0;
+        _askedByAi = false;
+        _fitAccum = null;
+        _fitSet = null;
         InputLog.Events.Clear();
     }
 
@@ -1101,6 +1151,7 @@ public sealed class AdvisorLoop : IDisposable
         ScanGeneration++;
         ScanResult r = _scanner.Scan();
         LastScan = r;
+        SyncFitRun();
         if (r.State is ScanState.NoRun or ScanState.Multiplayer)
         {
             ResetRunState();
@@ -1241,6 +1292,8 @@ public sealed class AdvisorLoop : IDisposable
             _askedPicked = r.Selection != null ? (int[])r.Selection.Context.OptionPicked.Clone() : Array.Empty<int>();
             _askedHash = hash;
             _askedStep = _step;
+            _askedFloor = d.Episode?.Run?.TotalFloor ?? 0;
+            _askedByAi = false;
             _askedOpen = true;
             _askedReply = null;
             _prevAction = -1;
@@ -1279,12 +1332,22 @@ public sealed class AdvisorLoop : IDisposable
         _askedOpen = false;
         _askedHash = 0;
         _askedStep = -1;
-        int action = _askedKind == DecisionKind.CardSelect && _askedSelection != null
-            ? SelectionStep(now)
-            : InputLog.Match(_asked, InputLog.Events);
+        bool isSelect = _askedKind == DecisionKind.CardSelect && _askedSelection != null;
+        int action = isSelect ? SelectionStep(now) : InputLog.Match(_asked, InputLog.Events);
         InputLog.Events.Clear();
         _prevAction = action;
         _prevStepId = action >= 0 ? resolvedStep : -1;
+        bool byAi = _askedByAi;
+        _askedByAi = false;
+        if (byAi)
+        {
+            // The advisor itself played this step: drop the pending picks so the model is never measured against itself.
+            _fitAccum = null;
+        }
+        else if (action >= 0)
+        {
+            ScoreAction(action);
+        }
         if (_cfg.LogDecisions)
         {
             DecisionLog(action);
@@ -1375,6 +1438,582 @@ public sealed class AdvisorLoop : IDisposable
             }
         }
         return -1;
+    }
+
+    /// <summary>
+    /// Marks the current ASK decision as executed by the advisor itself (F9 assist / F10 auto-play) so the player/model
+    /// fit statistic never counts the model's own output as a player choice.
+    /// </summary>
+    public void NoteAiAction() => _askedByAi = true;
+
+    /// <summary>
+    /// Keeps the statistic attached to the run and prunes abandoned futures. A new RunState instance (save/load, or a
+    /// brand-new run) that sits at or below the highest floor reached drops that floor and everything after it, so
+    /// reloading or rewinding can never keep counting a future the player no longer occupies, while plain forward play
+    /// never prunes anything. Steps are re-scored under their original keys, so replaying them replaces instead of adds.
+    /// </summary>
+    private void SyncFitRun()
+    {
+        RunState? run = null;
+        try { run = RunManager.Instance?.DebugOnlyGetState(); } catch { }
+        if (run == null || run.Players.Count != 1)
+        {
+            return;
+        }
+        bool swapped = _scanner.Episode != _fitEpisode;
+        _fitEpisode = _scanner.Episode;
+        int floor = run.TotalFloor;
+        if (floor <= 0)
+        {
+            return;
+        }
+        if (swapped ? floor <= _lastFitFloor : floor < _lastFitFloor)
+        {
+            _fit.PruneAtOrAboveFloor(floor);
+            _fitAccum = null;
+            _fitSet = null;
+        }
+        else if (floor != _lastFitFloor && _fitSet != null)
+        {
+            // Walking out of the room closes its screen (a shop has no Proceed button).
+            if (_fitSet.Collect)
+            {
+                CommitSet();
+            }
+            _fitSet = null;
+        }
+        _lastFitFloor = floor;
+    }
+
+    /// <summary>
+    /// Routes one resolved player action to the right kind of entry:
+    /// list screens (rewards/shop/treasure) score per item so the ORDER of taking things never matters; a combat step is
+    /// its own decision point; a card-select prompt is one entry scored as a set; everything else is keyed by the
+    /// decision point itself, so revisiting it replaces its score instead of adding a second sample.
+    /// </summary>
+    private void ScoreAction(int action)
+    {
+        switch (_askedKind)
+        {
+            case DecisionKind.Reward:
+                // Free-take list screen: every row is collectable at no cost, so the ORDER is meaningless and the whole
+                // screen is one entry scored as the value collected against the value that was on the table.
+                AccumulateSet(action);
+                break;
+
+            case DecisionKind.Shop:
+                // Exclusive by gold, and the model RE-RANKS after every purchase: each item is scored against the table
+                // frozen when the shelf was first acted on, never against the shrunken list left behind by the previous
+                // purchase (which would make the last item always win). Same purchases in any order score the same.
+                AccumulateShop(action);
+                break;
+
+            case DecisionKind.Treasure:
+                RecordFit(action, "I|" + _askedKind + "|" + _askedFloor + "|" + LabelAt(action));
+                break;
+
+            case DecisionKind.Combat:
+                RecordFit(action, "S|" + _askedFloor + "|" + _askedStep);
+                break;
+
+            case DecisionKind.CardSelect:
+                AccumulatePickSet(
+                    action,
+                    "G|" + DecisionKind.CardSelect + "|" + _askedFloor + "|" + SelectionSignature(),
+                    Labels.Kind(DecisionKind.CardSelect),
+                    a => a.Verb == Verb.SelectCard,
+                    a => a.Source.Index);
+                break;
+
+            case DecisionKind.Crystal:
+                // Revealing cells: which cells end up revealed is what matters, not the click order, and the hidden-cell
+                // list shrinks after every click (so the last click would always be its own best row).
+                AccumulatePickSet(
+                    action,
+                    "C|" + _askedFloor + "|" + DecisionSignature(),
+                    Labels.Kind(DecisionKind.Crystal),
+                    a => a.Verb == Verb.CrystalClick,
+                    a => a.Source.Index * 8 + a.Aux);
+                break;
+
+            default:
+                RecordFit(action, "G|" + _askedKind + "|" + _askedFloor + "|" + DecisionSignature());
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Free-take list screens (rewards): the model assigns the rows a large gap (100% / 0% / 0%) because it models a
+    /// canonical order, but taking the potion before the card is not a mistake. So the screen is scored as one entry by
+    /// VALUE COLLECTED against what was on the table: <c>Σp(taken) / Σp(all rows)</c>, snapshotted when the screen was
+    /// first acted on. Taking everything is 1.0 in any order; leaving a 0%-row behind costs nothing.
+    /// </summary>
+    private void AccumulateSet(int action)
+    {
+        string kind = _askedKind.ToString();
+        if (_fitSet != null && (!string.Equals(_fitSet.Kind, kind, StringComparison.Ordinal) || _fitSet.Floor != _askedFloor))
+        {
+            CommitSet();
+            _fitSet = null;
+        }
+        bool isTake = action >= 0 && action < _asked.Count && _asked[action].Verb == Verb.ChooseOption;
+        if (!isTake)
+        {
+            // Proceed / skip: close the screen. Nothing taken at all is an ordinary single-choice decision.
+            if (_fitSet != null)
+            {
+                CommitSet();
+                _fitSet = null;
+            }
+            else
+            {
+                RecordFit(action, "T|" + _askedKind + "|" + _askedFloor + "|skip");
+            }
+            return;
+        }
+        _fitSet ??= new FitSet
+        {
+            Kind = kind,
+            Floor = _askedFloor,
+            KindLabel = Labels.Kind(_askedKind),
+            Key = "T|" + _askedKind + "|" + _askedFloor,
+            Collect = true,
+        };
+        if (_fitSet.Offered.Count == 0)
+        {
+            SnapshotOffered(_fitSet);
+        }
+        string label = LabelAt(action);
+        if (!_fitSet.Taken.Contains(label))
+        {
+            _fitSet.Taken.Add(label);
+        }
+        CommitSet();
+    }
+
+    /// <summary>
+    /// Shop shelf: each purchase is its own entry, but every one of them is scored against the probability table frozen
+    /// when the shelf was first acted on. The model re-runs after each purchase, but that re-run only rescales the
+    /// remaining rows (softmax renormalisation); the ranking it produced for the full shelf is the part that carries
+    /// information. Scoring against the live shrunken list would make whichever item happens to be bought LAST score
+    /// 1.00 unconditionally, so the same basket in a different order would differ by up to 25 points.
+    /// </summary>
+    private void AccumulateShop(int action)
+    {
+        string kind = _askedKind.ToString();
+        if (_fitSet != null && (!string.Equals(_fitSet.Kind, kind, StringComparison.Ordinal) || _fitSet.Floor != _askedFloor))
+        {
+            // Screen switched: flush a pending collect entry (reward) before dropping it; shop rows are already committed.
+            if (_fitSet.Collect)
+            {
+                CommitSet();
+            }
+            _fitSet = null;
+        }
+        bool isTake = action >= 0 && action < _asked.Count && _asked[action].Verb == Verb.ChooseOption;
+        if (!isTake)
+        {
+            // Left the shelf without buying: one ordinary decision on the full screen.
+            if (_fitSet == null)
+            {
+                RecordFit(action, "T|" + _askedKind + "|" + _askedFloor + "|leave");
+            }
+            _fitSet = null;
+            return;
+        }
+        _fitSet ??= new FitSet
+        {
+            Kind = kind,
+            Floor = _askedFloor,
+            KindLabel = Labels.Kind(_askedKind),
+            Key = "T|" + _askedKind + "|" + _askedFloor,
+            Collect = false,
+        };
+        if (_fitSet.Offered.Count == 0)
+        {
+            SnapshotOffered(_fitSet);
+        }
+        string label = LabelAt(action);
+        if (!_fitSet.Offered.TryGetValue(label, out double p))
+        {
+            // A row that appeared after the snapshot (restocked) is left unjudged rather than guessed.
+            return;
+        }
+        double best = 0.0;
+        string topLabel = "";
+        foreach (KeyValuePair<string, double> kv in _fitSet.Offered)
+        {
+            if (kv.Value > best)
+            {
+                best = kv.Value;
+                topLabel = kv.Key;
+            }
+        }
+        if (best <= 1e-9)
+        {
+            return;
+        }
+        _fit.Set(
+            "I|" + _askedKind + "|" + _askedFloor + "|" + label,
+            p / best,
+            _fitSet.EntropyNorm,
+            _askedFloor,
+            _fitSet.KindLabel,
+            label,
+            p,
+            topLabel,
+            best);
+    }
+
+    /// <summary>Freezes the probability of every takeable row the first time this screen is acted on.</summary>
+    private void SnapshotOffered(FitSet set)
+    {
+        if (_askedReply?["actions"] is not JsonArray acts)
+        {
+            return;
+        }
+        for (int i = 0; i < acts.Count; i++)
+        {
+            if (acts[i] is not JsonObject a || a["banned"]?.GetValue<bool>() == true)
+            {
+                continue;
+            }
+            if (a["row"] is not JsonValue rv || !rv.TryGetValue(out int row))
+            {
+                continue;
+            }
+            if (row < 0 || row >= _asked.Count || _asked[row].Verb != Verb.ChooseOption)
+            {
+                continue;
+            }
+            set.Offered[LabelAt(row)] = Num(a["prob"]) ?? 0.0;
+        }
+        set.EntropyNorm = Num(_askedReply["entropy_norm"]) ?? 0.0;
+    }
+
+    private void CommitSet()
+    {
+        FitSet? set = _fitSet;
+        if (set == null || set.Offered.Count == 0)
+        {
+            return;
+        }
+        double total = 0.0;
+        foreach (double p in set.Offered.Values)
+        {
+            total += p;
+        }
+        if (total <= 1e-9)
+        {
+            return;
+        }
+        double taken = 0.0;
+        for (int i = 0; i < set.Taken.Count; i++)
+        {
+            if (set.Offered.TryGetValue(set.Taken[i], out double p))
+            {
+                taken += p;
+            }
+        }
+        string topLabel = "";
+        double topProb = 0.0;
+        foreach (KeyValuePair<string, double> kv in set.Offered)
+        {
+            if (kv.Value > topProb)
+            {
+                topProb = kv.Value;
+                topLabel = kv.Key;
+            }
+        }
+        _fit.Set(
+            set.Key,
+            taken / total,
+            set.EntropyNorm,
+            set.Floor,
+            set.KindLabel,
+            set.Taken.Count > 0 ? string.Join(" + ", set.Taken) : "-",
+            taken / Math.Max(1, set.Taken.Count),
+            topLabel,
+            topProb);
+    }
+
+    private string LabelAt(int action) =>
+        action >= 0 && action < _askedLabels.Count ? _askedLabels[action] : "#" + action;
+
+    /// <summary>
+    /// Shared core for every decision point where the player makes SEVERAL picks out of a list that the model re-ranks
+    /// after each one (multi-pick card select, crystal-sphere reveals). The shrunk list renormalises, so whatever is
+    /// picked last is always its own best row and would score 100% for free. The probability table of the first screen is
+    /// frozen instead, every pick is judged against it, and the entry is the picked mass over the exact best-k mass of
+    /// that frozen table. Pick order therefore cannot move the score, and k picks are compared against the best k.
+    /// </summary>
+    private void AccumulatePickSet(
+        int action,
+        string key,
+        string kindLabel,
+        Func<LegalAction, bool> isPick,
+        Func<LegalAction, int> keyOf)
+    {
+        if (_fitAccum != null && !string.Equals(_fitAccum.Key, key, StringComparison.Ordinal))
+        {
+            CommitAccum();
+            _fitAccum = null;
+        }
+        bool pick = action >= 0 && action < _asked.Count && isPick(_asked[action]);
+        if (!pick)
+        {
+            if (_fitAccum == null)
+            {
+                // Skipping / confirming with nothing picked is still a decision; same key, so a later pick replaces it.
+                RecordFit(action, key);
+            }
+            else
+            {
+                CommitAccum();
+                _fitAccum = null;
+            }
+            return;
+        }
+        _fitAccum ??= new FitAccum { Key = key, Floor = _askedFloor, Kind = kindLabel };
+        if (_fitAccum.Offered.Count == 0)
+        {
+            SnapshotPicks(_fitAccum, isPick, keyOf);
+        }
+        int ordinal = keyOf(_asked[action]);
+        if (!_fitAccum.Offered.TryGetValue(ordinal, out double p))
+        {
+            return;
+        }
+        _fitAccum.ChosenMass += p;
+        _fitAccum.Picked.TryGetValue(ordinal, out int used);
+        _fitAccum.Picked[ordinal] = used + 1;
+        _fitAccum.Chosen.Add(_fitAccum.Labels.TryGetValue(ordinal, out string? lbl) ? lbl : LabelAt(action));
+        CommitAccum();
+    }
+
+    /// <summary>Freezes the probability of every pickable row of the currently asked screen.</summary>
+    private void SnapshotPicks(FitAccum acc, Func<LegalAction, bool> isPick, Func<LegalAction, int> keyOf)
+    {
+        if (_askedReply?["actions"] is not JsonArray acts)
+        {
+            return;
+        }
+        for (int i = 0; i < acts.Count; i++)
+        {
+            if (acts[i] is not JsonObject a || a["banned"]?.GetValue<bool>() == true)
+            {
+                continue;
+            }
+            if (a["row"] is not JsonValue rv || !rv.TryGetValue(out int row))
+            {
+                continue;
+            }
+            if (row < 0 || row >= _asked.Count || !isPick(_asked[row]))
+            {
+                continue;
+            }
+            int ordinal = keyOf(_asked[row]);
+            acc.Offered[ordinal] = Num(a["prob"]) ?? 0.0;
+            acc.Labels[ordinal] = LabelAt(row);
+            if (!acc.Copies.ContainsKey(ordinal))
+            {
+                acc.Copies[ordinal] = 1;
+            }
+        }
+        // Merged pile options stand for several identical instances, so the best-k pool must honour that count.
+        if (_askedSelection != null)
+        {
+            CardSelectContext ctx = _askedSelection.Context;
+            IReadOnlyList<CardModel> opts = ctx.Options;
+            for (int i = 0; i < opts.Count; i++)
+            {
+                if (acc.Offered.ContainsKey(i) && ctx.OptionCounts != null && i < ctx.OptionCounts.Count)
+                {
+                    acc.Copies[i] = Math.Max(1, ctx.OptionCounts[i]);
+                }
+            }
+        }
+        acc.EntropyNorm = Num(_askedReply["entropy_norm"]) ?? 0.0;
+    }
+
+    private void CommitAccum()
+    {
+        FitAccum? acc = _fitAccum;
+        if (acc == null || acc.Offered.Count == 0 || acc.Chosen.Count == 0)
+        {
+            return;
+        }
+        // Exact best-k of the frozen table: take the highest probabilities, honouring how many copies each option has.
+        int k = acc.Chosen.Count;
+        List<KeyValuePair<int, double>> pool = new List<KeyValuePair<int, double>>(acc.Offered.Count * 2);
+        foreach (KeyValuePair<int, double> kv in acc.Offered)
+        {
+            acc.Copies.TryGetValue(kv.Key, out int copies);
+            for (int c = 0; c < Math.Max(1, copies); c++)
+            {
+                pool.Add(kv);
+            }
+        }
+        pool.Sort((x, y) => y.Value.CompareTo(x.Value));
+        double ideal = 0.0;
+        for (int i = 0; i < k && i < pool.Count; i++)
+        {
+            ideal += pool[i].Value;
+        }
+        if (ideal <= 1e-9)
+        {
+            return;
+        }
+        string top = pool.Count > 0 && pool[0].Key >= 0 && acc.Labels.TryGetValue(pool[0].Key, out string? tl) ? tl : "";
+        _fit.Set(
+            acc.Key,
+            acc.ChosenMass / ideal,
+            acc.EntropyNorm,
+            acc.Floor,
+            acc.Kind,
+            string.Join(" + ", acc.Chosen),
+            acc.ChosenMass / k,
+            top,
+            ideal / k);
+    }
+
+    /// <summary>
+    /// Reads the taken row's probability and the best legal row's probability out of the reply for this decision point.
+    /// Their ratio equals <c>exp(delta_logit)</c>, but taking it from the normalised probabilities stays correct even
+    /// when UXGuard changed which rows were legal.
+    /// </summary>
+    private bool TryScore(int action, out double pChosen, out double pBest, out double entropy, out string topLabel)
+    {
+        pChosen = 0.0;
+        pBest = 0.0;
+        entropy = 0.0;
+        topLabel = "";
+        JsonObject? reply = _askedReply;
+        if (reply?["actions"] is not JsonArray acts || acts.Count == 0)
+        {
+            return false;
+        }
+        JsonObject? chosen = null;
+        for (int i = 0; i < acts.Count; i++)
+        {
+            if (acts[i] is JsonObject a && a["row"] is JsonValue rv && rv.TryGetValue(out int row) && row == action)
+            {
+                chosen = a;
+                break;
+            }
+        }
+        if (chosen == null || chosen["banned"]?.GetValue<bool>() == true)
+        {
+            return false;
+        }
+        pChosen = Num(chosen["prob"]) ?? 0.0;
+        entropy = Num(reply["entropy_norm"]) ?? 0.0;
+        int bestRow = -1;
+        for (int i = 0; i < acts.Count; i++)
+        {
+            if (acts[i] is not JsonObject a || a["banned"]?.GetValue<bool>() == true)
+            {
+                continue;
+            }
+            double p = Num(a["prob"]) ?? 0.0;
+            if (p > pBest)
+            {
+                pBest = p;
+                bestRow = a["row"] is JsonValue rv && rv.TryGetValue(out int r) ? r : -1;
+            }
+        }
+        topLabel = bestRow >= 0 && bestRow < _askedLabels.Count ? _askedLabels[bestRow] : "";
+        return true;
+    }
+
+    private void RecordFit(int action, string key)
+    {
+        if (!TryScore(action, out double pChosen, out double pBest, out double entropy, out string topLabel) || pBest <= 0.0)
+        {
+            return;
+        }
+        string chosenLabel = action < _askedLabels.Count ? _askedLabels[action] : "#" + action;
+        _fit.Set(key, pChosen / pBest, entropy, _askedFloor, Labels.Kind(_askedKind), chosenLabel, pChosen, topLabel, pBest);
+    }
+
+    /// <summary>FNV-1a over the visible action labels: identifies one decision point by what it actually offered.</summary>
+    private string DecisionSignature()
+    {
+        uint h = 2166136261u;
+        for (int i = 0; i < _askedLabels.Count; i++)
+        {
+            string s = _askedLabels[i] ?? "";
+            for (int c = 0; c < s.Length; c++)
+            {
+                h = (h ^ s[c]) * 16777619u;
+            }
+            h = (h ^ '\u0001') * 16777619u;
+        }
+        return h.ToString("x8");
+    }
+
+    /// <summary>
+    /// Identifies the card-select prompt itself (kind, pick budget and the candidate list) instead of its action labels,
+    /// which carry a "(N left)" counter that changes with every pick.
+    /// </summary>
+    private string SelectionSignature()
+    {
+        CardSelectBuilder? sel = _askedSelection;
+        if (sel == null)
+        {
+            return "-";
+        }
+        CardSelectContext ctx = sel.Context;
+        System.Text.StringBuilder sb = new System.Text.StringBuilder(96);
+        sb.Append((int)ctx.Kind).Append(':').Append(ctx.MaxSelect);
+        IReadOnlyList<CardModel> opts = ctx.Options;
+        for (int i = 0; i < opts.Count; i++)
+        {
+            sb.Append('|').Append(opts[i]?.Id?.Entry ?? "?");
+        }
+        uint h = 2166136261u;
+        for (int i = 0; i < sb.Length; i++)
+        {
+            h = (h ^ sb[i]) * 16777619u;
+        }
+        return h.ToString("x8");
+    }
+
+    /// <summary>HUD tooltip body: decision count plus the three largest player/model disagreements of this run.</summary>
+    private string FitTooltip()
+    {
+        string key = $"{_fit.Count}|{_fit.Perfect}|{_fit.SyncRate:0.0000}";
+        if (key == _fitTipKey)
+        {
+            return _fitTipCache;
+        }
+        _fitTipKey = key;
+        _fitTipCache = BuildFitTooltip();
+        return _fitTipCache;
+    }
+
+    private string BuildFitTooltip()
+    {
+        if (!_fit.HasData)
+        {
+            return Labels.Chinese
+                ? "尚无手操决策：接管(F9/F10)与强制推进不计入拟合度"
+                : "No player decisions yet: assist (F9) / auto-play (F10) steps are not counted";
+        }
+        bool zh = Labels.Chinese;
+        System.Text.StringBuilder sb = new System.Text.StringBuilder(256);
+        sb.Append(zh
+            ? $"手操 {_fit.Count} 步 · 与 AI 首选一致 {_fit.Perfect} 步（{(_fit.Count > 0 ? _fit.Perfect * 100.0 / _fit.Count : 0.0):0.0}%）"
+            : $"{_fit.Count} player steps · {_fit.Perfect} matched the AI top pick ({(_fit.Count > 0 ? _fit.Perfect * 100.0 / _fit.Count : 0.0):0.0}%)");
+        IReadOnlyList<FitTracker.WorstStep> worst = _fit.Worst;
+        for (int i = 0; i < worst.Count; i++)
+        {
+            FitTracker.WorstStep w = worst[i];
+            sb.Append('\n').Append(zh
+                ? $"{w.Kind} · 第{w.Floor}层：你选「{w.Chosen}」({w.ChosenProb * 100:0.#}%)，AI 首选「{w.Top}」({w.TopProb * 100:0.#}%) · {w.Score * 100:0.#}%"
+                : $"{w.Kind} · floor {w.Floor}: you 「{w.Chosen}」({w.ChosenProb * 100:0.#}%), AI 「{w.Top}」({w.TopProb * 100:0.#}%) · {w.Score * 100:0.#}%");
+        }
+        return sb.ToString();
     }
 
     private void DecisionLog(int action)
@@ -1630,6 +2269,49 @@ public sealed class AdvisorLoop : IDisposable
         }
     }
 
+    private AutoplayStatus ComputeAutoplayStatus()
+    {
+        if (!_autoPlay.Enabled)
+        {
+            return AutoplayStatus.Off;
+        }
+        if (_autoPlayMismatchPaused)
+        {
+            return AutoplayStatus.PausedMismatch;
+        }
+        if (_settings.Visible || _modelSwitching)
+        {
+            return AutoplayStatus.PausedBusy;
+        }
+        return AutoplayStatus.Running;
+    }
+
+    private void SyncAutoplayBadge()
+    {
+        _hud.SetAutoplayState(ComputeAutoplayStatus(), _cfg.AutoplayKey);
+    }
+
+    private void SetAutoplayEnabled(bool enabled, string source)
+    {
+        if (_autoPlay.Enabled == enabled)
+        {
+            SyncAutoplayBadge();
+            return;
+        }
+        _autoPlay.Enabled = enabled;
+        _autoPlay.ResetPending();
+        _autoPlayWarning = "";
+        _autoPlayMismatchPaused = enabled && IsSevereCharacterMismatch();
+        RefreshBackgroundGuard();
+        Log.Info($"{source} auto-play -> {(enabled ? "ON" : "OFF")}" + (_autoPlayMismatchPaused ? " (paused: mismatch)" : ""));
+        _settings.RefreshFromConfig();
+        UpdateHeaderModel();
+        UpdateMismatchWarning();
+        SyncAutoplayBadge();
+        ConnectionStatus(null);
+        Render();
+    }
+
     private void UpdateHeaderModel()
     {
         JsonObject? hello = _client.Hello;
@@ -1646,11 +2328,6 @@ public sealed class AdvisorLoop : IDisposable
         string modePrefix = string.Equals(_liveSelectionMode, "manual", StringComparison.OrdinalIgnoreCase)
             ? (Labels.Chinese ? "[手动] " : "[Pin] ")
             : "";
-        string autoBadge = !_autoPlay.Enabled
-            ? ""
-            : _autoPlayMismatchPaused
-                ? (Labels.Chinese ? " · 自动暂停(不匹配)" : " · AUTO PAUSED")
-                : (Labels.Chinese ? " · 自动运行" : " · AUTO");
         string proto = _client.Connected ? CurrentProtocolTag() : "";
         string portNote = _server != null && _cfg.AutoManageServer && _server.EffectivePort != _cfg.ServerPort
             ? $" · :{_server.EffectivePort}"
@@ -1659,14 +2336,7 @@ public sealed class AdvisorLoop : IDisposable
         {
             string formatted = Labels.FormatModelVersion(modelLabel, modelVer, proto);
             string fullTooltip = Labels.FormatModelVersion(string.IsNullOrEmpty(_liveModelFile) ? modelLabel : _liveModelFile, modelVer, proto);
-            _hud.SetModel(modePrefix + formatted + autoBadge + portNote, fullTooltip);
-        }
-        else if (_autoPlay.Enabled)
-        {
-            string txt = _autoPlayMismatchPaused
-                ? (Labels.Chinese ? "自动暂停(不匹配)" : "AUTO PAUSED")
-                : (Labels.Chinese ? "自动运行" : "AUTO");
-            _hud.SetModel(txt + portNote, txt + portNote);
+            _hud.SetModel(modePrefix + formatted + portNote, fullTooltip);
         }
         else
         {
@@ -1736,7 +2406,9 @@ public sealed class AdvisorLoop : IDisposable
             maxHp = mh;
         }
         _hud.SetMetrics(pwin, Num(reply["value"]), inCombat ? Num(reply["hp_pred"]) : null, Num(reply["floors_pred"]),
-            Num(reply["infer_ms"]) + _encodeMs, curHp, maxHp);
+            Num(reply["infer_ms"]) + _encodeMs, curHp, maxHp,
+            _cfg.ShowFitRate ? _fit.SyncRate : null,
+            _cfg.ShowFitRate ? FitTooltip() : null);
         _topBarWinRate.SetCombatHpLoss(inCombat ? Num(reply["hp_pred"]) : null, curHp, maxHp);
         JsonArray acts = (JsonArray)reply["actions"]!;
         // Collapse identical actions (e.g. duplicate cards in hand) while STRICTLY preserving the server's

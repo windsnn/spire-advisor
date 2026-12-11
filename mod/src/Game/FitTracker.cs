@@ -1,0 +1,242 @@
+using System;
+using System.Collections.Generic;
+
+namespace SpireAdvisor.Game;
+
+/// <summary>
+/// Agreement between the player's own choices and the model's policy, one entry per decision point.
+/// </summary>
+/// <remarks>
+/// Entries are keyed by the identity of the decision point (kind + floor + the room/prompt it belongs to), not by the
+/// individual click. Re-asking the same point (skip a card reward and come back, re-open a reward screen, replay a
+/// selection) therefore REPLACES its entry instead of adding a second sample, so the number always reflects where the
+/// player finally landed.
+/// <para>
+/// Each entry is scored as the probability mass of the set actually taken divided by the mass of the best set of the
+/// same size (<c>Σp(chosen) / Σp(top |k|)</c>). For a single choice this is exactly the relative score
+/// <c>exp(Δlogit)</c>; for a multi-pick screen it makes the ORDER of the picks irrelevant, which is what matters when a
+/// reward list or a shop is consumed.
+/// </para>
+/// </remarks>
+public sealed class FitTracker
+{
+    /// <summary>One scored decision point, kept for the HUD tooltip's "biggest disagreements" list.</summary>
+    public readonly struct WorstStep
+    {
+        public readonly double Score;
+        public readonly int Floor;
+        public readonly string Kind;
+        public readonly string Chosen;
+        public readonly string Top;
+        public readonly double TopProb;
+        public readonly double ChosenProb;
+
+        public WorstStep(double score, int floor, string kind, string chosen, string top, double topProb, double chosenProb)
+        {
+            Score = score;
+            Floor = floor;
+            Kind = kind;
+            Chosen = chosen;
+            Top = top;
+            TopProb = topProb;
+            ChosenProb = chosenProb;
+        }
+    }
+
+    private sealed class Entry
+    {
+        public double Score;
+        public double Weight;
+        public int Floor;
+        public string Kind = "";
+        public string Chosen = "";
+        public string Top = "";
+        public double TopProb;
+        public double ChosenProb;
+    }
+
+    private const int MaxWorst = 3;
+    private const int MaxEntries = 512;
+    private const double MinWeight = 0.15;
+
+    private readonly Dictionary<string, Entry> _entries = new Dictionary<string, Entry>(StringComparer.Ordinal);
+    private readonly List<string> _order = new List<string>(64);
+    private readonly object _lock = new object();
+
+    /// <summary>Number of scored decision points in this run.</summary>
+    public int Count
+    {
+        get { lock (_lock) { return _entries.Count; } }
+    }
+
+    /// <summary>How many of them ended exactly on the model's preferred pick(s).</summary>
+    public int Perfect
+    {
+        get
+        {
+            lock (_lock)
+            {
+                int n = 0;
+                foreach (Entry e in _entries.Values)
+                {
+                    if (e.Score >= 0.999)
+                    {
+                        n++;
+                    }
+                }
+                return n;
+            }
+        }
+    }
+
+    public bool HasData
+    {
+        get { lock (_lock) { return _entries.Count > 0; } }
+    }
+
+    /// <summary>Entropy-weighted agreement in [0, 1], or null before the first scored decision.</summary>
+    public double? SyncRate
+    {
+        get
+        {
+            lock (_lock)
+            {
+                double sum = 0.0;
+                double wsum = 0.0;
+                foreach (Entry e in _entries.Values)
+                {
+                    sum += e.Weight * e.Score;
+                    wsum += e.Weight;
+                }
+                return wsum > 0.0 ? sum / wsum : (double?)null;
+            }
+        }
+    }
+
+    /// <summary>Up to three lowest-scoring decision points, worst first.</summary>
+    public IReadOnlyList<WorstStep> Worst
+    {
+        get
+        {
+            lock (_lock)
+            {
+                List<Entry> worst = new List<Entry>(MaxWorst);
+                foreach (Entry e in _entries.Values)
+                {
+                    if (e.Score >= 0.999)
+                    {
+                        continue;
+                    }
+                    int idx = worst.FindIndex(x => e.Score < x.Score);
+                    if (idx < 0)
+                    {
+                        idx = worst.Count;
+                    }
+                    if (idx >= MaxWorst)
+                    {
+                        continue;
+                    }
+                    worst.Insert(idx, e);
+                    if (worst.Count > MaxWorst)
+                    {
+                        worst.RemoveAt(worst.Count - 1);
+                    }
+                }
+                WorstStep[] result = new WorstStep[worst.Count];
+                for (int i = 0; i < worst.Count; i++)
+                {
+                    Entry e = worst[i];
+                    result[i] = new WorstStep(e.Score, e.Floor, e.Kind, e.Chosen, e.Top, e.TopProb, e.ChosenProb);
+                }
+                return result;
+            }
+        }
+    }
+
+    /// <summary>Inserts or REPLACES the score of one decision point (same key = the same point revisited).</summary>
+    public void Set(
+        string key,
+        double score,
+        double entropyNorm,
+        int floor,
+        string kind,
+        string chosenLabel,
+        double chosenProb,
+        string topLabel,
+        double topProb)
+    {
+        if (string.IsNullOrEmpty(key))
+        {
+            return;
+        }
+        double s = double.IsFinite(score) ? Math.Clamp(score, 0.0, 1.0) : 0.0;
+        double h = double.IsFinite(entropyNorm) ? Math.Clamp(entropyNorm, 0.0, 1.0) : 0.0;
+
+        Entry entry = new Entry
+        {
+            Score = s,
+            Weight = MinWeight + (1.0 - MinWeight) * h,
+            Floor = floor,
+            Kind = kind ?? "",
+            Chosen = chosenLabel ?? "",
+            ChosenProb = double.IsFinite(chosenProb) ? Math.Clamp(chosenProb, 0.0, 1.0) : 0.0,
+            Top = topLabel ?? "",
+            TopProb = double.IsFinite(topProb) ? Math.Clamp(topProb, 0.0, 1.0) : 0.0,
+        };
+
+        lock (_lock)
+        {
+            if (!_entries.ContainsKey(key))
+            {
+                _order.Add(key);
+                if (_order.Count > MaxEntries)
+                {
+                    _entries.Remove(_order[0]);
+                    _order.RemoveAt(0);
+                }
+            }
+            _entries[key] = entry;
+        }
+    }
+
+    /// <summary>
+    /// Drops every entry at or above <paramref name="floor"/>: used when the run moves backwards (floor rewind or a
+    /// save/load back to an earlier point) so the abandoned future never keeps counting.
+    /// </summary>
+    public void PruneAtOrAboveFloor(int floor)
+    {
+        if (floor <= 0)
+        {
+            return;
+        }
+        lock (_lock)
+        {
+            List<string> dead = null!;
+            foreach (KeyValuePair<string, Entry> kv in _entries)
+            {
+                if (kv.Value.Floor >= floor)
+                {
+                    (dead ??= new List<string>()).Add(kv.Key);
+                }
+            }
+            if (dead == null)
+            {
+                return;
+            }
+            for (int i = 0; i < dead.Count; i++)
+            {
+                _entries.Remove(dead[i]);
+                _order.Remove(dead[i]);
+            }
+        }
+    }
+
+    public void Reset()
+    {
+        lock (_lock)
+        {
+            _entries.Clear();
+            _order.Clear();
+        }
+    }
+}

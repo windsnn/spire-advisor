@@ -353,6 +353,11 @@ public sealed class SettingsPanel : IDisposable
             v => { _cfg.ShowCombatHpLoss = v; NotifyChanged(immediateSave: true); },
             expand: false);
 
+        AddTogglePill(toggleFlow, zh ? "手操拟合度" : "Player Fit Rate",
+            () => _cfg.ShowFitRate,
+            v => { _cfg.ShowFitRate = v; NotifyChanged(immediateSave: true); },
+            expand: false);
+
         if (_server != null)
         {
             HFlowContainer srvRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };

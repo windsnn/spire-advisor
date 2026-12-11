@@ -15,6 +15,15 @@ public struct HudRow
     public bool Pending;
 }
 
+/// <summary>Live state of the watchable auto-play driver shown on the HUD.</summary>
+public enum AutoplayStatus
+{
+    Off,
+    Running,
+    PausedMismatch,
+    PausedBusy,
+}
+
 /// <summary>
 /// The in-game overlay: a CanvasLayer above the game UI with one dark, gold-trimmed panel (or platinum-cyan frosted
 /// lab theme on beta builds) in the style of the game's own tooltips. No node subclass (a mod assembly has no Godot
@@ -55,23 +64,33 @@ public sealed class Hud : IDisposable
 
     private readonly CanvasLayer _layer;
     private readonly PanelContainer _panel;
+    private readonly StyleBoxFlat _panelBox;
     private readonly VBoxContainer _expandedRoot;
     private readonly HBoxContainer _miniBar;
     private readonly Label _miniWin;
+    private readonly Button _miniAutoplayBtn;
     private readonly Button _miniExpandBtn;
     private readonly Button _miniSettingsBtn;
 
     private readonly Label _title;
     private readonly Label _versionTag;
     private readonly Label _model;
+    private readonly Button _autoplayBtn;
     private readonly Button _detailBtn;
     private readonly Button _collapseBtn;
     private readonly Button _settingsBtn;
     private readonly StyleBoxFlat _headerBtnNormal;
     private readonly StyleBoxFlat _headerBtnActive;
+    private readonly StyleBoxFlat _autoOffNormal;
+    private readonly StyleBoxFlat _autoOffHover;
+    private readonly StyleBoxFlat _autoOnNormal;
+    private readonly StyleBoxFlat _autoOnHover;
+    private readonly StyleBoxFlat _autoPauseNormal;
+    private readonly StyleBoxFlat _autoPauseHover;
     private readonly Label _win;
     private readonly Label _value;
     private readonly Label _hp;
+    private readonly Label _fit;
     private readonly Label _floors;
     private readonly Label _latency;
     private readonly Label _context;
@@ -98,6 +117,8 @@ public sealed class Hud : IDisposable
     private string _detailKey = "F7";
     private string _toggleKey = "F8";
     private string _settingsKey = "F11";
+    private string _autoplayKey = "F10";
+    private AutoplayStatus _autoplayStatus = AutoplayStatus.Off;
 
     public bool Detailed { get; private set; }
 
@@ -107,6 +128,9 @@ public sealed class Hud : IDisposable
 
     /// <summary>Called with the new position after a drag ends.</summary>
     public Action<Vector2>? Moved;
+
+    /// <summary>Called when the user clicks the HUD's Auto-Play indicator pill.</summary>
+    public Action? AutoplayToggled;
 
     /// <summary>Called when the user clicks the HUD header's Settings button.</summary>
     public Action? OpenSettings;
@@ -139,17 +163,17 @@ public sealed class Hud : IDisposable
         _layer = new CanvasLayer { Layer = 90, Name = "SpireAdvisorHud" };
         parent.AddChild(_layer);
         _panel = new PanelContainer { Name = "Panel", MouseFilter = Control.MouseFilterEnum.Stop };
-        StyleBoxFlat box = new StyleBoxFlat
+        _panelBox = new StyleBoxFlat
         {
             BgColor = ThemePanelBg,
             BorderColor = new Color(accent, Entry.IsBetaVersion ? 0.90f : 0.85f),
             ShadowColor = new Color(0f, 0f, 0f, Entry.IsBetaVersion ? 0.58f : 0.45f),
             ShadowSize = (int)((Entry.IsBetaVersion ? 14 : 10) * _scale),
         };
-        box.SetBorderWidthAll(Math.Max(1, (int)(2 * _scale)));
-        box.SetCornerRadiusAll((int)(10 * _scale));
-        box.SetContentMarginAll(12 * _scale);
-        _panel.AddThemeStyleboxOverride("panel", box);
+        _panelBox.SetBorderWidthAll(Math.Max(1, (int)(2 * _scale)));
+        _panelBox.SetCornerRadiusAll((int)(10 * _scale));
+        _panelBox.SetContentMarginAll(12 * _scale);
+        _panel.AddThemeStyleboxOverride("panel", _panelBox);
         _layer.AddChild(_panel);
 
         VBoxContainer outer = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
@@ -158,6 +182,12 @@ public sealed class Hud : IDisposable
 
         _headerBtnNormal = MakeBtnBox(new Color(accent, 0.10f), new Color(accent, 0.50f));
         _headerBtnActive = MakeBtnBox(new Color(accent, 0.28f), new Color(accent, 0.92f));
+        _autoOffNormal = MakeBtnBox(new Color(1f, 1f, 1f, 0.05f), new Color(Muted, 0.48f));
+        _autoOffHover = MakeBtnBox(new Color(1f, 1f, 1f, 0.12f), new Color(Cream, 0.75f));
+        _autoOnNormal = MakeBtnBox(new Color(Good, 0.22f), new Color(Good, 0.92f));
+        _autoOnHover = MakeBtnBox(new Color(Good, 0.34f), Good);
+        _autoPauseNormal = MakeBtnBox(new Color(Mid, 0.20f), new Color(Mid, 0.90f));
+        _autoPauseHover = MakeBtnBox(new Color(Mid, 0.32f), Mid);
 
         // ---- Mini-Pill Bar (shown when Collapsed == true; still draggable, clickable to expand) ----
         _miniBar = new HBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore, Visible = Collapsed };
@@ -170,6 +200,8 @@ public sealed class Hud : IDisposable
             _miniBar.AddChild(CreateBetaBadge(_scale));
         }
         _miniWin = MakeLabel(_miniBar, "", 14, Muted, bold: true);
+        _miniAutoplayBtn = MakeHeaderButton(_miniBar, "");
+        _miniAutoplayBtn.Pressed += () => AutoplayToggled?.Invoke();
         _miniExpandBtn = MakeHeaderButton(_miniBar, "");
         _miniExpandBtn.Pressed += () => SetCollapsed(false, notify: true);
         _miniSettingsBtn = MakeHeaderButton(_miniBar, "⚙");
@@ -190,6 +222,8 @@ public sealed class Hud : IDisposable
         Control headSpacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
         head.AddChild(headSpacer);
 
+        _autoplayBtn = MakeHeaderButton(head, "");
+        _autoplayBtn.Pressed += () => AutoplayToggled?.Invoke();
         _detailBtn = MakeHeaderButton(head, "");
         _detailBtn.Pressed += () =>
         {
@@ -214,6 +248,9 @@ public sealed class Hud : IDisposable
         _value = MakeLabel(metrics, "", 15, Cream);
         _hp = MakeLabel(metrics, "", 15, Cream);
         _hp.MouseFilter = Control.MouseFilterEnum.Pass;
+        _fit = MakeLabel(metrics, "", 15, Cream);
+        _fit.MouseFilter = Control.MouseFilterEnum.Pass;
+        _fit.Visible = false;
         _floors = MakeLabel(metrics, "", 15, Cream);
         _latency = MakeLabel(metrics, "", 13, Muted);
 
@@ -300,8 +337,9 @@ public sealed class Hud : IDisposable
         position.X = Math.Clamp(position.X, 0, Math.Max(0, vp.X - 180 * _scale));
         position.Y = Math.Clamp(position.Y, 0, Math.Max(0, vp.Y - 80 * _scale));
         _panel.Position = position;
-        SetKeysHint("F7", "F8", "F11");
+        SetKeysHint("F7", "F8", "F11", "F10");
         UpdateDetailButtonVisual();
+        UpdateAutoplayVisual();
         UpdateMiniWinLabel();
     }
 
@@ -353,12 +391,26 @@ public sealed class Hud : IDisposable
         }
     }
 
-    public void SetKeysHint(string detail, string toggle, string settings = "F11")
+    public void SetKeysHint(string detail, string toggle, string settings = "F11", string autoplay = "F10")
     {
         _detailKey = detail;
         _toggleKey = toggle;
         _settingsKey = settings;
+        _autoplayKey = string.IsNullOrWhiteSpace(autoplay) ? "F10" : autoplay;
         RefreshLanguage();
+    }
+
+    public void SetAutoplayState(AutoplayStatus status, string? hotkey = null)
+    {
+        string key = string.IsNullOrWhiteSpace(hotkey) ? _autoplayKey : hotkey;
+        if (_autoplayStatus == status && _autoplayKey == key)
+        {
+            return;
+        }
+        _autoplayStatus = status;
+        _autoplayKey = key;
+        UpdateAutoplayVisual();
+        ResetSize();
     }
 
     public void RefreshLanguage()
@@ -373,9 +425,89 @@ public sealed class Hud : IDisposable
         _miniExpandBtn.Text = zh ? "展开" : "Show";
         _miniExpandBtn.TooltipText = zh ? "展开 SpireAdvisor 面板" : "Expand SpireAdvisor overlay";
         _miniSettingsBtn.TooltipText = _settingsBtn.TooltipText;
+        UpdateAutoplayVisual();
         UpdateDetailButtonVisual();
         UpdateMiniWinLabel();
         ResetSize();
+    }
+
+    private void UpdateAutoplayVisual()
+    {
+        bool zh = SpireAdvisor.Decisions.Labels.Chinese;
+        string fullText;
+        string miniText;
+        string tooltip;
+        Color fontColor;
+        StyleBoxFlat normalStyle;
+        StyleBoxFlat hoverStyle;
+        Color panelBorder;
+
+        switch (_autoplayStatus)
+        {
+            case AutoplayStatus.Running:
+                fullText = zh ? "● 接管中" : "● AUTO";
+                miniText = zh ? "● 接管中" : "● AUTO";
+                tooltip = zh
+                    ? $"AI 正在自动接管操作；点击或按 {_autoplayKey} 立即停止"
+                    : $"Auto-Play is ACTIVE; click or press {_autoplayKey} to stop";
+                fontColor = Good;
+                normalStyle = _autoOnNormal;
+                hoverStyle = _autoOnHover;
+                panelBorder = new Color(Good, 0.92f);
+                break;
+
+            case AutoplayStatus.PausedMismatch:
+                fullText = zh ? "⏸ 已暂停" : "⏸ PAUSED";
+                miniText = zh ? "⏸ 暂停" : "⏸ PAUSE";
+                tooltip = zh
+                    ? $"已开启接管，但因角色与模型不匹配而暂停；点击或按 {_autoplayKey} 关闭"
+                    : $"Auto-Play paused due to character/model mismatch; click or press {_autoplayKey} to disable";
+                fontColor = Mid;
+                normalStyle = _autoPauseNormal;
+                hoverStyle = _autoPauseHover;
+                panelBorder = new Color(Mid, 0.90f);
+                break;
+
+            case AutoplayStatus.PausedBusy:
+                fullText = zh ? "⏸ 暂挂中" : "⏸ HOLD";
+                miniText = zh ? "⏸ 暂挂" : "⏸ HOLD";
+                tooltip = zh
+                    ? $"已开启接管，正在等待设置关闭或模型切换完成；点击或按 {_autoplayKey} 关闭"
+                    : $"Auto-Play on hold while Settings is open or model is switching; click or press {_autoplayKey} to disable";
+                fontColor = Mid;
+                normalStyle = _autoPauseNormal;
+                hoverStyle = _autoPauseHover;
+                panelBorder = new Color(Mid, 0.90f);
+                break;
+
+            default:
+                fullText = zh ? $"○ 未接管 ({_autoplayKey})" : $"○ Manual ({_autoplayKey})";
+                miniText = zh ? "○ 未接管" : "○ Manual";
+                tooltip = zh
+                    ? $"当前未开启自动接管；点击或按 {_autoplayKey} 开启自动爬塔"
+                    : $"Auto-Play is OFF; click or press {_autoplayKey} to enable";
+                fontColor = Muted;
+                normalStyle = _autoOffNormal;
+                hoverStyle = _autoOffHover;
+                panelBorder = new Color(ThemeAccent, Entry.IsBetaVersion ? 0.90f : 0.85f);
+                break;
+        }
+
+        _panelBox.BorderColor = panelBorder;
+        ApplyAutoplayBtnStyle(_autoplayBtn, fullText, tooltip, fontColor, normalStyle, hoverStyle);
+        ApplyAutoplayBtnStyle(_miniAutoplayBtn, miniText, tooltip, fontColor, normalStyle, hoverStyle);
+    }
+
+    private static void ApplyAutoplayBtnStyle(Button btn, string text, string tooltip, Color fontColor, StyleBoxFlat normalStyle, StyleBoxFlat hoverStyle)
+    {
+        btn.Text = text;
+        btn.TooltipText = tooltip;
+        btn.AddThemeColorOverride("font_color", fontColor);
+        btn.AddThemeColorOverride("font_hover_color", Cream);
+        btn.AddThemeColorOverride("font_pressed_color", Cream);
+        btn.AddThemeStyleboxOverride("normal", normalStyle);
+        btn.AddThemeStyleboxOverride("hover", hoverStyle);
+        btn.AddThemeStyleboxOverride("pressed", hoverStyle);
     }
 
     private void UpdateDetailButtonVisual()
@@ -689,6 +821,9 @@ public sealed class Hud : IDisposable
 
     public static Color WinColor(double p) => p >= 0.6 ? Good : p >= 0.3 ? Mid : Bad;
 
+    /// <summary>Colour ramp for the player/model fit rate.</summary>
+    public static Color FitColor(double rate) => rate >= 0.80 ? Good : rate >= 0.55 ? Mid : Bad;
+
     public static bool TryComputeCombatHpDelta(double? hpPred, int? curHp, int? maxHp, out double delta, out double predEndHp, out double ratio)
     {
         delta = 0;
@@ -742,7 +877,16 @@ public sealed class Hud : IDisposable
         _miniWin.AddThemeColorOverride("font_color", _lastPwin.HasValue ? WinColor(_lastPwin.Value) : Muted);
     }
 
-    public void SetMetrics(double? pwin, double? value, double? hpPred, double? floors, double? ms, int? curHp = null, int? maxHp = null)
+    public void SetMetrics(
+        double? pwin,
+        double? value,
+        double? hpPred,
+        double? floors,
+        double? ms,
+        int? curHp = null,
+        int? maxHp = null,
+        double? fitRate = null,
+        string? fitTooltip = null)
     {
         bool zh = SpireAdvisor.Decisions.Labels.Chinese;
         _lastPwin = pwin;
@@ -771,6 +915,19 @@ public sealed class Hud : IDisposable
             _hp.TooltipText = "";
         }
         _floors.Text = floors.HasValue ? (zh ? "剩余 " : "floors ") + floors.Value.ToString("0.0") + (zh ? " 层" : "") : "";
+        if (fitRate.HasValue && double.IsFinite(fitRate.Value))
+        {
+            double rate = Math.Clamp(fitRate.Value, 0.0, 1.0);
+            _fit.Visible = true;
+            _fit.Text = (zh ? "拟合 " : "Fit ") + (rate * 100.0).ToString("0.0") + "%";
+            _fit.AddThemeColorOverride("font_color", FitColor(rate));
+        }
+        else
+        {
+            _fit.Visible = false;
+            _fit.Text = "";
+        }
+        _fit.TooltipText = fitTooltip ?? "";
         _latency.Text = ms.HasValue ? ms.Value.ToString("0") + " ms" : "";
         UpdateMiniWinLabel();
     }

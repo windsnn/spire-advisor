@@ -114,6 +114,9 @@ public sealed class Config
     [JsonPropertyName("show_topbar_winrate")] public bool ShowTopbarWinrate { get; set; } = true;
     [JsonPropertyName("show_combat_hp_loss")] public bool ShowCombatHpLoss { get; set; } = true;
 
+    // HUD metric: how closely the player's own choices follow the model's policy (entropy-weighted, AI steps excluded).
+    [JsonPropertyName("show_fit_rate")] public bool ShowFitRate { get; set; } = true;
+
     private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true };
 
     public static string NormalizeLanguage(string? lang)
@@ -284,6 +287,7 @@ public sealed class Config
         AssistClickEnabled = d.AssistClickEnabled;
         ShowTopbarWinrate = d.ShowTopbarWinrate;
         ShowCombatHpLoss = d.ShowCombatHpLoss;
+        ShowFitRate = d.ShowFitRate;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
         AutoplayGameMode = d.AutoplayGameMode;
         AutoplayCharacter = d.AutoplayCharacter;
