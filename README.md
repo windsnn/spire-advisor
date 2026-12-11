@@ -242,6 +242,7 @@ Tests bind an ephemeral localhost port (`0`), run self-contained synthetic `Spir
 - **HUD shows "not connected" / 未连接推理服务**: Click **📂 Open Models Folder** on the HUD to verify `.pt` weights are placed (first-time PyTorch install takes 1–3 min; click **📄 View Setup Log** to inspect `server_bootstrap.log`). If using a manual server, verify `start_server.ps1` (or `start_server.sh`) is running on the configured host/port.
 - **HUD does not appear in-game**: Verify SpireAdvisor is enabled in **Settings → Mods**; on first-ever mod enablement STS2 prompts you to approve mods and restart once. Check `%LOCALAPPDATA%\SpireAdvisor\advisor.log`.
 - **Game updated past v0.115.0**: The vocabulary and observation encoder are pinned to STS2 `v0.115.0`. Update the mod & vocab when a new game patch releases.
+- **Card picks stall on the Android / mobile port**: That port adds a second-tap confirmation on the reward and choose-a-card screens (first tap only pins the card, then an injected `AndroidMobileConfirm` button submits it). The takeover presses that button automatically; on desktop the node does not exist and nothing changes. / **安卓手机端选牌卡住**：手机端在奖励选牌与选一张牌界面上加了二次确认（第一次点牌只是钉住卡面，再由注入的确认按钮提交），接管会自动按下该按钮；桌面上没有这个节点，行为不变。
 
 ## License
 

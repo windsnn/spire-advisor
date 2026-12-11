@@ -186,6 +186,55 @@ public static class Assist
     internal static bool Clickable(Control? c) => c != null && GodotObject.IsInstanceValid(c) && c.IsVisibleInTree() && !c.IsQueuedForDeletion() && (c is not NClickableControl cc || cc.IsEnabled);
 
     /// <summary>
+    /// Node name of the confirm button the Android port injects for its second-tap selection confirmation
+    /// (its MobileSelectionConfirmationPatches: "mobile_selection_confirmation", on by default on mobile).
+    /// </summary>
+    private const string MobileSelectionConfirmName = "AndroidMobileConfirm";
+
+    /// <summary>
+    /// The Android port turns the first tap on a reward / choose-a-card holder into "pin the card, arm this button"
+    /// instead of completing the pick, so a picked card has to be confirmed by a second press. Returns null on the
+    /// desktop build, where the port never injects the node.
+    /// </summary>
+    internal static NConfirmButton? FindMobileSelectionConfirm(Node screen)
+    {
+        if (!GodotObject.IsInstanceValid(screen))
+        {
+            return null;
+        }
+        NConfirmButton? b = screen.GetNodeOrNull<NConfirmButton>(MobileSelectionConfirmName);
+        return Clickable(b) ? b : null;
+    }
+
+    /// <summary>
+    /// Second half of a mobile-confirmed pick: the port arms the button inside the same press handler, but a screen
+    /// without the node (desktop, or a non-confirming screen) is left alone and costs a single lookup.
+    /// </summary>
+    private static async Task<bool> PressMobileSelectionConfirm(Node screen)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            if (!GodotObject.IsInstanceValid(screen))
+            {
+                return false;
+            }
+            NConfirmButton? b = screen.GetNodeOrNull<NConfirmButton>(MobileSelectionConfirmName);
+            if (b == null)
+            {
+                return false;
+            }
+            if (Clickable(b))
+            {
+                b.ForceClick();
+                return true;
+            }
+            // Armed but still animating in (or not yet enabled for this holder): give it a couple of frames.
+            await Frames(2);
+        }
+        return false;
+    }
+
+    /// <summary>
     /// The holder a pick of <paramref name="instances"/> should be marked / clicked on. Shared by the assist and the
     /// highlighter so the frame is always on the card that would be clicked.
     /// <para>
@@ -501,7 +550,7 @@ public static class Assist
             case DecisionKind.Reward:
                 return Reward(a);
             case DecisionKind.CardReward:
-                return CardReward(a);
+                return await CardReward(a);
             case DecisionKind.CardSelect:
                 return await CardSelect(a, (CardSelectContext)context!);
             case DecisionKind.Event:
@@ -567,7 +616,7 @@ public static class Assist
         return true;
     }
 
-    private static bool CardReward(LegalAction a)
+    private static async Task<bool> CardReward(LegalAction a)
     {
         if (NOverlayStack.Instance?.Peek() is not NCardRewardSelectionScreen screen || !GodotObject.IsInstanceValid(screen))
         {
@@ -581,6 +630,8 @@ public static class Assist
                 return false;
             }
             h.EmitSignal(NCardHolder.SignalName.Pressed, h);
+            // Mobile: the press above only pins the card, the injected confirm button submits it.
+            await PressMobileSelectionConfirm(screen);
             return true;
         }
         int k = -1;
@@ -732,6 +783,8 @@ public static class Assist
                     return false;
                 }
                 holder.EmitSignal(NCardHolder.SignalName.Pressed, holder);
+                // Mobile: same second-tap confirmation as the reward screen (NChooseACardSelectionScreen).
+                await PressMobileSelectionConfirm(screen);
                 return true;
             }
             case Verb.ConfirmSelection:
