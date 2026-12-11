@@ -64,7 +64,6 @@ public sealed class Hud : IDisposable
     private readonly Label _title;
     private readonly Label _versionTag;
     private readonly Label _model;
-    private readonly Button _hpLossBtn;
     private readonly Button _detailBtn;
     private readonly Button _collapseBtn;
     private readonly Button _settingsBtn;
@@ -100,8 +99,6 @@ public sealed class Hud : IDisposable
     private string _toggleKey = "F8";
     private string _settingsKey = "F11";
 
-    public bool ShowHpLoss { get; private set; }
-
     public bool Detailed { get; private set; }
 
     public bool Collapsed { get; private set; }
@@ -117,9 +114,6 @@ public sealed class Hud : IDisposable
     /// <summary>Called when the user clicks the HUD header's Details button.</summary>
     public Action? DetailToggled;
 
-    /// <summary>Called when the user toggles the combat HP loss quick switch in the HUD header.</summary>
-    public Action<bool>? HpLossToggled;
-
     /// <summary>Called when the user collapses or expands the HUD mini-pill.</summary>
     public Action<bool>? CollapsedChanged;
 
@@ -134,12 +128,11 @@ public sealed class Hud : IDisposable
         public Label Delta = null!;
     }
 
-    public Hud(Node parent, float scale, Vector2 position, bool visible, bool detailed, bool collapsed = false, bool showHpLoss = true)
+    public Hud(Node parent, float scale, Vector2 position, bool visible, bool detailed, bool collapsed = false)
     {
         _scale = Math.Clamp(scale, 0.65f, 1.8f);
         Detailed = detailed;
         Collapsed = collapsed;
-        ShowHpLoss = showHpLoss;
         Color accent = ThemeAccent;
         Color accentDim = ThemeAccentDim;
 
@@ -197,12 +190,6 @@ public sealed class Hud : IDisposable
         Control headSpacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
         head.AddChild(headSpacer);
 
-        _hpLossBtn = MakeHeaderButton(head, "");
-        _hpLossBtn.Pressed += () =>
-        {
-            SetShowHpLoss(!ShowHpLoss);
-            HpLossToggled?.Invoke(ShowHpLoss);
-        };
         _detailBtn = MakeHeaderButton(head, "");
         _detailBtn.Pressed += () =>
         {
@@ -314,7 +301,6 @@ public sealed class Hud : IDisposable
         position.Y = Math.Clamp(position.Y, 0, Math.Max(0, vp.Y - 80 * _scale));
         _panel.Position = position;
         SetKeysHint("F7", "F8", "F11");
-        UpdateHpLossButtonVisual();
         UpdateDetailButtonVisual();
         UpdateMiniWinLabel();
     }
@@ -378,8 +364,6 @@ public sealed class Hud : IDisposable
     public void RefreshLanguage()
     {
         bool zh = SpireAdvisor.Decisions.Labels.Chinese;
-        _hpLossBtn.Text = zh ? "战损" : "ΔHP";
-        _hpLossBtn.TooltipText = zh ? "显示/隐藏战斗预计战损（同步顶栏状态）" : "Show/hide combat Est. ΔHP (syncs top-bar)";
         _detailBtn.Text = zh ? "详情" : "Details";
         _detailBtn.TooltipText = zh ? $"切换详细数据 ({_detailKey})" : $"Toggle detailed metrics ({_detailKey})";
         _collapseBtn.Text = zh ? "收起" : "Fold";
@@ -389,27 +373,8 @@ public sealed class Hud : IDisposable
         _miniExpandBtn.Text = zh ? "展开" : "Show";
         _miniExpandBtn.TooltipText = zh ? "展开 SpireAdvisor 面板" : "Expand SpireAdvisor overlay";
         _miniSettingsBtn.TooltipText = _settingsBtn.TooltipText;
-        UpdateHpLossButtonVisual();
         UpdateDetailButtonVisual();
         UpdateMiniWinLabel();
-        ResetSize();
-    }
-
-    private void UpdateHpLossButtonVisual()
-    {
-        _hpLossBtn.AddThemeStyleboxOverride("normal", ShowHpLoss ? _headerBtnActive : _headerBtnNormal);
-        _hpLossBtn.AddThemeColorOverride("font_color", ShowHpLoss ? Cream : Muted);
-    }
-
-    public void SetShowHpLoss(bool show)
-    {
-        if (ShowHpLoss == show)
-        {
-            return;
-        }
-        ShowHpLoss = show;
-        _hp.Visible = ShowHpLoss && _hasHpMetric;
-        UpdateHpLossButtonVisual();
         ResetSize();
     }
 
@@ -770,7 +735,7 @@ public sealed class Hud : IDisposable
         _win.AddThemeColorOverride("font_color", pwin.HasValue ? WinColor(pwin.Value) : Muted);
         _value.Text = value.HasValue ? "V " + value.Value.ToString("0.000") : "";
         _hasHpMetric = hpPred.HasValue;
-        _hp.Visible = ShowHpLoss && _hasHpMetric;
+        _hp.Visible = _hasHpMetric;
         if (TryComputeCombatHpDelta(hpPred, curHp, maxHp, out int delta, out int predEndHp, out double ratio))
         {
             string sign = delta > 0 ? "+" + delta : delta.ToString();

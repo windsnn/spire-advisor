@@ -348,7 +348,7 @@ public sealed class SettingsPanel : IDisposable
             v => { _cfg.ShowTopbarWinrate = v; NotifyChanged(immediateSave: true); },
             expand: false);
 
-        AddTogglePill(toggleFlow, zh ? "战斗预计战损" : "Combat Est. ΔHP",
+        AddTogglePill(toggleFlow, zh ? "顶栏战损" : "Top-Bar Est. ΔHP",
             () => _cfg.ShowCombatHpLoss,
             v => { _cfg.ShowCombatHpLoss = v; NotifyChanged(immediateSave: true); },
             expand: false);

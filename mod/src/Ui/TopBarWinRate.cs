@@ -39,8 +39,6 @@ public sealed class TopBarWinRate : IDisposable
     private bool _enabled;
     private bool _showHpLoss;
 
-    public Action<bool>? HpLossToggled;
-
     public bool ShowHpLoss
     {
         get => _showHpLoss;
@@ -233,13 +231,11 @@ public sealed class TopBarWinRate : IDisposable
         HBoxContainer hpBox = new HBoxContainer
         {
             Name = "HpLossSwitch",
-            MouseFilter = Control.MouseFilterEnum.Stop,
-            MouseDefaultCursorShape = Control.CursorShape.PointingHand,
+            MouseFilter = Control.MouseFilterEnum.Ignore,
             CustomMinimumSize = new Vector2(0, 80),
             Visible = false,
         };
         hpBox.AddThemeConstantOverride("separation", 6);
-        hpBox.GuiInput += OnHpBoxGuiInput;
         row.AddChild(hpBox);
 
         Label hpPrefix = new Label
@@ -280,17 +276,6 @@ public sealed class TopBarWinRate : IDisposable
         _hpPrefixLabel = hpPrefix;
         _hpValueLabel = hpVal;
         RefreshLabelsIfAttached();
-    }
-
-    private void OnHpBoxGuiInput(InputEvent e)
-    {
-        if (e is InputEventMouseButton mb && mb.Pressed && mb.ButtonIndex == MouseButton.Left)
-        {
-            _showHpLoss = !_showHpLoss;
-            RefreshLabelsIfAttached();
-            HpLossToggled?.Invoke(_showHpLoss);
-            _hpBox?.AcceptEvent();
-        }
     }
 
     private static void ApplyTopBarStyle(Label label, Font? font, int fontSize, int outlineSize, int shadowX, int shadowY, Color color)
@@ -346,33 +331,28 @@ public sealed class TopBarWinRate : IDisposable
             && GodotObject.IsInstanceValid(_hpValueLabel))
         {
             bool inCombat = _hpPred.HasValue;
-            _hpBox.Visible = inCombat;
-            if (inCombat)
+            bool showHp = inCombat && _showHpLoss;
+            _hpBox.Visible = showHp;
+            if (showHp)
             {
-                string key = $"{zh}|{_showHpLoss}|{_hpPred:0.0000}|{_curHp}|{_maxHp}";
+                string key = $"{zh}|{_hpPred:0.0000}|{_curHp}|{_maxHp}";
                 if (key != _renderedHpKey)
                 {
                     _renderedHpKey = key;
                     _hpPrefixLabel.Text = zh ? "战损" : "ΔHP";
-                    if (!_showHpLoss)
-                    {
-                        _hpValueLabel.Text = zh ? "隐" : "Off";
-                        _hpValueLabel.AddThemeColorOverride("font_color", Hud.Muted);
-                        _hpBox.TooltipText = zh ? "预计战损已隐藏，点击恢复显示" : "Est. ΔHP hidden, click to show";
-                    }
-                    else if (Hud.TryComputeCombatHpDelta(_hpPred, _curHp, _maxHp, out int delta, out int predEndHp, out double ratio))
+                    if (Hud.TryComputeCombatHpDelta(_hpPred, _curHp, _maxHp, out int delta, out int predEndHp, out double ratio))
                     {
                         _hpValueLabel.Text = delta > 0 ? "+" + delta : delta.ToString();
                         _hpValueLabel.AddThemeColorOverride("font_color", Hud.HpDeltaColor(delta, _curHp));
                         _hpBox.TooltipText = zh
-                            ? $"预计战后 HP: {predEndHp}/{_maxHp} ({ratio * 100:0}%)\n点击快捷隐藏/显示预计战损"
-                            : $"Est. post-combat HP: {predEndHp}/{_maxHp} ({ratio * 100:0}%)\nClick to toggle Est. ΔHP";
+                            ? $"预计战后 HP: {predEndHp}/{_maxHp} ({ratio * 100:0}%)"
+                            : $"Est. post-combat HP: {predEndHp}/{_maxHp} ({ratio * 100:0}%)";
                     }
                     else
                     {
                         _hpValueLabel.Text = (_hpPred!.Value * 100.0).ToString("0") + "%";
                         _hpValueLabel.AddThemeColorOverride("font_color", Hud.Cream);
-                        _hpBox.TooltipText = zh ? "点击快捷隐藏/显示预计战损" : "Click to toggle Est. ΔHP";
+                        _hpBox.TooltipText = string.Empty;
                     }
                 }
             }
