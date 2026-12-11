@@ -23,6 +23,7 @@ public sealed class TopBarWinRate : IDisposable
 
     private NTopBar? _attachedBar;
     private MarginContainer? _root;
+    private HBoxContainer? _winBox;
     private Label? _prefixLabel;
     private Label? _valueLabel;
     private HBoxContainer? _hpBox;
@@ -60,10 +61,7 @@ public sealed class TopBarWinRate : IDisposable
             if (_enabled != value)
             {
                 _enabled = value;
-                if (!_enabled && _root != null && GodotObject.IsInstanceValid(_root))
-                {
-                    _root.Visible = false;
-                }
+                ApplyVisibility();
             }
         }
     }
@@ -112,6 +110,7 @@ public sealed class TopBarWinRate : IDisposable
                 {
                     _attachedBar = null;
                     _root = null;
+                    _winBox = null;
                     _prefixLabel = null;
                     _valueLabel = null;
                     _hpBox = null;
@@ -124,7 +123,9 @@ public sealed class TopBarWinRate : IDisposable
                 return;
             }
 
-            if (!_enabled)
+            // The win-rate and HP-loss readouts are independent toggles: attaching is only
+            // pointless when neither of them currently has anything to show.
+            if (!_enabled && !(_showHpLoss && _hpPred.HasValue))
             {
                 if (_root != null && GodotObject.IsInstanceValid(_root))
                 {
@@ -138,14 +139,7 @@ public sealed class TopBarWinRate : IDisposable
                 Attach(topBar);
             }
 
-            if (_root != null && GodotObject.IsInstanceValid(_root))
-            {
-                if (!_root.Visible)
-                {
-                    _root.Visible = true;
-                }
-                RefreshLabelsIfAttached();
-            }
+            RefreshLabelsIfAttached();
         }
         catch (Exception e)
         {
@@ -157,6 +151,7 @@ public sealed class TopBarWinRate : IDisposable
     {
         _attachedBar = topBar;
         _root = null;
+        _winBox = null;
         _prefixLabel = null;
         _valueLabel = null;
         _hpBox = null;
@@ -207,6 +202,15 @@ public sealed class TopBarWinRate : IDisposable
         row.AddThemeConstantOverride("separation", 6);
         wrap.AddChild(row);
 
+        HBoxContainer winBox = new HBoxContainer
+        {
+            Name = "WinRateSwitch",
+            MouseFilter = Control.MouseFilterEnum.Ignore,
+            CustomMinimumSize = new Vector2(0, 80),
+        };
+        winBox.AddThemeConstantOverride("separation", 6);
+        row.AddChild(winBox);
+
         Label prefix = new Label
         {
             Name = "PrefixLabel",
@@ -215,7 +219,7 @@ public sealed class TopBarWinRate : IDisposable
             CustomMinimumSize = new Vector2(0, 80),
         };
         ApplyTopBarStyle(prefix, textFont, fontSize: 24, outlineSize: 10, shadowX: 4, shadowY: 3, TopBarPrefixColor);
-        row.AddChild(prefix);
+        winBox.AddChild(prefix);
 
         Label val = new Label
         {
@@ -226,7 +230,7 @@ public sealed class TopBarWinRate : IDisposable
             CustomMinimumSize = new Vector2(96, 80),
         };
         ApplyTopBarStyle(val, numFont, fontSize: 32, outlineSize: 12, shadowX: 5, shadowY: 4, Hud.Muted);
-        row.AddChild(val);
+        winBox.AddChild(val);
 
         HBoxContainer hpBox = new HBoxContainer
         {
@@ -270,6 +274,7 @@ public sealed class TopBarWinRate : IDisposable
         }
 
         _root = wrap;
+        _winBox = winBox;
         _prefixLabel = prefix;
         _valueLabel = val;
         _hpBox = hpBox;
@@ -300,6 +305,7 @@ public sealed class TopBarWinRate : IDisposable
             || !GodotObject.IsInstanceValid(_prefixLabel)
             || !GodotObject.IsInstanceValid(_valueLabel))
         {
+            ApplyVisibility();
             return;
         }
         bool zh = Labels.Chinese;
@@ -330,9 +336,7 @@ public sealed class TopBarWinRate : IDisposable
             && GodotObject.IsInstanceValid(_hpPrefixLabel)
             && GodotObject.IsInstanceValid(_hpValueLabel))
         {
-            bool inCombat = _hpPred.HasValue;
-            bool showHp = inCombat && _showHpLoss;
-            _hpBox.Visible = showHp;
+            bool showHp = _showHpLoss && _hpPred.HasValue;
             if (showHp)
             {
                 bool ok = Hud.TryComputeCombatHpDelta(_hpPred, _curHp, _maxHp, out double delta, out double predEndHp, out double ratio);
@@ -360,6 +364,32 @@ public sealed class TopBarWinRate : IDisposable
                 }
             }
         }
+
+        ApplyVisibility();
+    }
+
+    /// <summary>
+    /// Applies the two independent visibility toggles: the win-rate group follows <see cref="Enabled"/>,
+    /// the HP-loss group follows <see cref="ShowHpLoss"/> (and requires an active combat estimate).
+    /// The container itself only takes top-bar space while at least one group is visible.
+    /// </summary>
+    private void ApplyVisibility()
+    {
+        bool showWin = _enabled;
+        bool showHp = _showHpLoss && _hpPred.HasValue;
+
+        if (_winBox != null && GodotObject.IsInstanceValid(_winBox))
+        {
+            _winBox.Visible = showWin;
+        }
+        if (_hpBox != null && GodotObject.IsInstanceValid(_hpBox))
+        {
+            _hpBox.Visible = showHp;
+        }
+        if (_root != null && GodotObject.IsInstanceValid(_root))
+        {
+            _root.Visible = showWin || showHp;
+        }
     }
 
     public void Dispose()
@@ -377,6 +407,7 @@ public sealed class TopBarWinRate : IDisposable
             // Never throw during shutdown.
         }
         _root = null;
+        _winBox = null;
         _prefixLabel = null;
         _valueLabel = null;
         _hpBox = null;
