@@ -148,6 +148,20 @@ public sealed class FitTracker
         public IReadOnlyList<string>? FinalFallbackLabels;
     }
 
+    private sealed class StagedStep
+    {
+        public object? PromptToken;
+        public object? RewardRef;
+        public FitDomain Domain;
+        public int Floor;
+        public string KindLabel = "";
+        public string KindCode = "";
+        public int ChosenRow;
+        public JsonObject? Reply;
+        public IReadOnlyList<LegalAction> Actions = Array.Empty<LegalAction>();
+        public IReadOnlyList<string> Labels = Array.Empty<string>();
+    }
+
     private const int MaxWorst = 3;
     private const int MaxEntries = 4096;
     private const double MinWeight = 0.15;
@@ -165,6 +179,9 @@ public sealed class FitTracker
     private int _lastEpisode = -1;
     private int _lastCombatRound;
     private CardSelectSession? _cardSelect;
+    private StagedStep? _pendingParent;
+    private StagedStep? _pendingProceed;
+    private readonly List<StagedStep> _deferredRewardSkips = new List<StagedStep>(4);
 
     public int Count
     {
@@ -241,6 +258,11 @@ public sealed class FitTracker
     public object? PendingCardSelectToken
     {
         get { lock (_lock) { return _cardSelect?.Token; } }
+    }
+
+    public bool HasPendingProceedOrSkips
+    {
+        get { lock (_lock) { return _pendingProceed != null || _deferredRewardSkips.Count > 0; } }
     }
 
     /// <summary>Up to three decision points the model was confident about and the player diverged from, ensuring both Combat and Macro disagreements are represented when present.</summary>
@@ -379,6 +401,9 @@ public sealed class FitTracker
             {
                 PruneAtOrAboveFloorLocked(floor);
                 _cardSelect = null;
+                _pendingParent = null;
+                _pendingProceed = null;
+                _deferredRewardSkips.Clear();
             }
 
             _lastFloor = floor;
@@ -414,6 +439,205 @@ public sealed class FitTracker
         lock (_lock)
         {
             _cardSelect = null;
+            _pendingParent = null;
+        }
+    }
+
+    public void ClearAllPending()
+    {
+        lock (_lock)
+        {
+            _cardSelect = null;
+            _pendingParent = null;
+            _pendingProceed = null;
+            _deferredRewardSkips.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Stages a parent decision (such as Rest -> Smith, Shop -> Purge, or Reward -> CardReward) that opened a
+    /// backable/cancelable child overlay. It is only committed once the child action takes irreversible effect.
+    /// </summary>
+    public void StageParentDecision(
+        object promptToken,
+        FitDomain domain,
+        int floor,
+        string kindLabel,
+        string kindCode,
+        int chosenRow,
+        JsonObject? reply,
+        IReadOnlyList<LegalAction> actions,
+        IReadOnlyList<string> labels,
+        object? rewardRef = null)
+    {
+        lock (_lock)
+        {
+            _pendingParent = MakeStagedStep(promptToken, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels);
+        }
+    }
+
+    private static StagedStep MakeStagedStep(
+        object? promptToken,
+        object? rewardRef,
+        FitDomain domain,
+        int floor,
+        string kindLabel,
+        string kindCode,
+        int chosenRow,
+        JsonObject? reply,
+        IReadOnlyList<LegalAction> actions,
+        IReadOnlyList<string> labels)
+    {
+        return new StagedStep
+        {
+            PromptToken = promptToken,
+            RewardRef = rewardRef,
+            Domain = domain,
+            Floor = floor,
+            KindLabel = kindLabel,
+            KindCode = kindCode,
+            ChosenRow = chosenRow,
+            Reply = reply,
+            Actions = new List<LegalAction>(actions),
+            Labels = new List<string>(labels),
+        };
+    }
+
+    private void CommitStagedStepLocked(StagedStep step)
+    {
+        if (step.ChosenRow < 0)
+        {
+            return;
+        }
+        CanonicalFrame frame = BuildCanonicalFrame(step.Reply, step.Actions, step.Labels);
+        if (!frame.IsDecision || !frame.RowToCanonical.TryGetValue(step.ChosenRow, out int canonIdx))
+        {
+            return;
+        }
+        CanonicalOption chosen = frame.Options[canonIdx];
+        double score = Math.Clamp(chosen.Prob / frame.TopProb, 0.0, 1.0);
+        double weight = ApplyStrategicWeight(step.Domain, step.KindCode, frame.Weight);
+        string key = NextKeyLocked(step.Domain, step.KindCode, step.Floor);
+        PutEntryLocked(key, step.Domain, score, weight, step.Floor, step.KindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb);
+    }
+
+    public void CommitPendingParent(object promptToken)
+    {
+        lock (_lock)
+        {
+            if (_pendingParent != null && ReferenceEquals(_pendingParent.PromptToken, promptToken))
+            {
+                StagedStep parent = _pendingParent;
+                _pendingParent = null;
+                CommitStagedStepLocked(parent);
+            }
+        }
+    }
+
+    public void CancelPendingParent(object promptToken)
+    {
+        lock (_lock)
+        {
+            if (_pendingParent != null && ReferenceEquals(_pendingParent.PromptToken, promptToken))
+            {
+                _pendingParent = null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Records that the player opened a CardReward and clicked Skip (which keeps the CardReward in NRewardsScreen),
+    /// holding it until the player actually travels to the next map node without claiming it.
+    /// </summary>
+    public void StageDeferredRewardSkip(
+        object rewardRef,
+        FitDomain domain,
+        int floor,
+        string kindLabel,
+        string kindCode,
+        int chosenRow,
+        JsonObject? reply,
+        IReadOnlyList<LegalAction> actions,
+        IReadOnlyList<string> labels)
+    {
+        lock (_lock)
+        {
+            StagedStep step = MakeStagedStep(null, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels);
+            for (int i = 0; i < _deferredRewardSkips.Count; i++)
+            {
+                if (ReferenceEquals(_deferredRewardSkips[i].RewardRef, rewardRef))
+                {
+                    _deferredRewardSkips[i] = step;
+                    return;
+                }
+            }
+            _deferredRewardSkips.Add(step);
+        }
+    }
+
+    public void RemoveDeferredRewardSkip(object? rewardRef)
+    {
+        if (rewardRef == null)
+        {
+            return;
+        }
+        lock (_lock)
+        {
+            for (int i = _deferredRewardSkips.Count - 1; i >= 0; i--)
+            {
+                if (ReferenceEquals(_deferredRewardSkips[i].RewardRef, rewardRef))
+                {
+                    _deferredRewardSkips.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Stages a room/reward Proceed click that opened the Map screen, committing only once a map node is chosen.
+    /// </summary>
+    public void StagePendingProceed(
+        FitDomain domain,
+        int floor,
+        string kindLabel,
+        string kindCode,
+        int chosenRow,
+        JsonObject? reply,
+        IReadOnlyList<LegalAction> actions,
+        IReadOnlyList<string> labels)
+    {
+        lock (_lock)
+        {
+            _pendingProceed = MakeStagedStep(null, null, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels);
+        }
+    }
+
+    public void CommitPendingProceedAndDeferredSkips()
+    {
+        lock (_lock)
+        {
+            if (_pendingProceed != null)
+            {
+                StagedStep proc = _pendingProceed;
+                _pendingProceed = null;
+                CommitStagedStepLocked(proc);
+            }
+            if (_deferredRewardSkips.Count > 0)
+            {
+                for (int i = 0; i < _deferredRewardSkips.Count; i++)
+                {
+                    CommitStagedStepLocked(_deferredRewardSkips[i]);
+                }
+                _deferredRewardSkips.Clear();
+            }
+        }
+    }
+
+    public void CancelPendingProceed()
+    {
+        lock (_lock)
+        {
+            _pendingProceed = null;
         }
     }
 
@@ -726,6 +950,32 @@ public sealed class FitTracker
 
             // Prompt just completed / closed.
             _cardSelect = null;
+            StagedStep? pendingParent = _pendingParent != null && ReferenceEquals(_pendingParent.PromptToken, promptToken)
+                ? _pendingParent
+                : null;
+            if (pendingParent != null)
+            {
+                _pendingParent = null;
+            }
+
+            bool hasConfirmedSelection = chosenVerb is Verb.SelectCard or Verb.ConfirmSelection or Verb.Skip
+                || (pickedAfterCards != null && pickedAfterCards.Count > 0)
+                || (finalOrdinals != null && finalOrdinals.Count > 0);
+            bool wasCancelled = chosenVerb == Verb.Cancel
+                || (pendingParent != null && !hasConfirmedSelection);
+
+            if (wasCancelled && pendingParent != null)
+            {
+                // Player cancelled out of a cancelable sub-selection (e.g. Rest -> Smith -> Cancel back to Rest):
+                // discard both the tentative parent click and the child cancel so weights/fit stay untouched.
+                return;
+            }
+
+            if (pendingParent != null)
+            {
+                CommitStagedStepLocked(pendingParent);
+            }
+
             if (byAi || (session != null && session.TaintedByAi))
             {
                 return;
@@ -794,11 +1044,34 @@ public sealed class FitTracker
         lock (_lock)
         {
             CardSelectSession? session = _cardSelect;
+            StagedStep? pendingParent = _pendingParent != null && ReferenceEquals(_pendingParent.PromptToken, promptToken)
+                ? _pendingParent
+                : null;
+            if (pendingParent != null)
+            {
+                _pendingParent = null;
+            }
+
             if (session == null || !ReferenceEquals(session.Token, promptToken))
             {
+                if (pendingParent != null && finalCards != null && finalCards.Count > 0)
+                {
+                    CommitStagedStepLocked(pendingParent);
+                }
                 return;
             }
             _cardSelect = null;
+
+            if (pendingParent != null && (finalCards == null || finalCards.Count == 0))
+            {
+                // Closed without selecting any card: cancel back to parent screen, discard both.
+                return;
+            }
+            if (pendingParent != null)
+            {
+                CommitStagedStepLocked(pendingParent);
+            }
+
             if (session.TaintedByAi)
             {
                 return;
@@ -1129,6 +1402,9 @@ public sealed class FitTracker
         _order.Clear();
         _floorSeq.Clear();
         _cardSelect = null;
+        _pendingParent = null;
+        _pendingProceed = null;
+        _deferredRewardSkips.Clear();
     }
 
     private int CountByDomain(FitDomain domain)

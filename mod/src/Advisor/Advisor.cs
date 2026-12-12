@@ -93,6 +93,8 @@ public sealed class AdvisorLoop : IDisposable
     private int[] _askedPicked = Array.Empty<int>();
     private CardModel[] _askedPickedCards = Array.Empty<CardModel>();
     private SelectionPrompt? _activeSelectPrompt;
+    private object? _pendingParentToken;
+    private object? _pendingParentRewardRef;
     private bool _askedOpen;
     private ulong _askedHash;
     private int _askedStep = -1;
@@ -102,6 +104,10 @@ public sealed class AdvisorLoop : IDisposable
     private int _prevStepId = -1;
     private bool _shownMapPeek;
     private bool _inMapPeek;
+    private bool _proceedOpenedMap;
+    private bool _wasInPendingMap;
+    private bool _mapUnlockedInRoom;
+    private object? _mapUnlockedRoom;
     private bool _heldConfirmPopup;
     private bool _askedInCombat;
     private JsonObject? _askedReply;
@@ -445,13 +451,19 @@ public sealed class AdvisorLoop : IDisposable
         if (!keepMapPeek)
         {
             _inMapPeek = false;
+            _proceedOpenedMap = false;
+            _wasInPendingMap = false;
+            _mapUnlockedInRoom = false;
+            _mapUnlockedRoom = null;
         }
         _heldConfirmPopup = false;
         InputLog.Events.Clear();
         if (clearCardSelect)
         {
-            _fit.ClearPendingCardSelect();
+            _fit.ClearAllPending();
             _activeSelectPrompt = null;
+            _pendingParentToken = null;
+            _pendingParentRewardRef = null;
         }
     }
 
@@ -1102,11 +1114,17 @@ public sealed class AdvisorLoop : IDisposable
         _askedPicked = Array.Empty<int>();
         _askedPickedCards = Array.Empty<CardModel>();
         _activeSelectPrompt = null;
+        _pendingParentToken = null;
+        _pendingParentRewardRef = null;
         _askedReply = null;
         _prevAction = -1;
         _prevStepId = -1;
         _shownMapPeek = false;
         _inMapPeek = false;
+        _proceedOpenedMap = false;
+        _wasInPendingMap = false;
+        _mapUnlockedInRoom = false;
+        _mapUnlockedRoom = null;
         _heldConfirmPopup = false;
         _step = 0;
         _autoSteps = 0;
@@ -1117,7 +1135,7 @@ public sealed class AdvisorLoop : IDisposable
         _lastMismatchRf = 0;
         _askedFloor = 0;
         _askedByAi = false;
-        _fit.ClearPendingCardSelect();
+        _fit.ClearAllPending();
         InputLog.Events.Clear();
     }
 
@@ -1129,6 +1147,10 @@ public sealed class AdvisorLoop : IDisposable
             return;
         }
         _activeSelectPrompt = null;
+        if (ReferenceEquals(_pendingParentToken, prompt))
+        {
+            _pendingParentToken = null;
+        }
         List<CardModel>? final = ReadSelectionFinal(prompt);
         List<object>? finalCards = null;
         List<string>? finalLabels = null;
@@ -1205,10 +1227,55 @@ public sealed class AdvisorLoop : IDisposable
             InputLog.PruneConfirmCancelEvents();
             _heldConfirmPopup = false;
         }
+        object? currentRoom = d.Episode?.Run?.CurrentRoom;
         bool hasTravelEvent = InputLog.Events.Exists(e => e.Verb == Verb.Travel);
+        bool hasProceedEvent = InputLog.Events.Exists(e => e.Verb == Verb.Proceed);
+
+        // If we just exited a Map screen (including single-node ScanState.Auto maps) before ResolvePrevious,
+        // settle or cancel any pending Proceed / deferred CardReward skips based on whether we actually left the room.
+        if (d.Kind != DecisionKind.Map && _wasInPendingMap)
+        {
+            _wasInPendingMap = false;
+            if (hasTravelEvent || !ReferenceEquals(currentRoom, _mapUnlockedRoom))
+            {
+                _fit.CommitPendingProceedAndDeferredSkips();
+            }
+            else if (_askedKind != DecisionKind.Map)
+            {
+                _fit.CancelPendingProceed();
+            }
+        }
+
+        if (!ReferenceEquals(currentRoom, _mapUnlockedRoom) || d.Kind == DecisionKind.Combat)
+        {
+            _mapUnlockedInRoom = false;
+            _mapUnlockedRoom = null;
+        }
+
+        bool openedMapViaProceed = d.Kind == DecisionKind.Map
+            && (_proceedOpenedMap || hasProceedEvent);
+        if (d.Kind == DecisionKind.Map && openedMapViaProceed)
+        {
+            _proceedOpenedMap = true;
+            _mapUnlockedInRoom = true;
+            _mapUnlockedRoom = currentRoom;
+            _wasInPendingMap = true;
+        }
+        else if (d.Kind == DecisionKind.Map && _fit.HasPendingProceedOrSkips && !r.MapPeek)
+        {
+            _wasInPendingMap = true;
+        }
+        else if (d.Kind != DecisionKind.Map)
+        {
+            _proceedOpenedMap = false;
+        }
+
+        bool isUnlockedReopenMap = d.Kind == DecisionKind.Map && !r.MapPeek && _mapUnlockedInRoom;
         bool isMapPeek = r.State == ScanState.Ask
             && d.Kind == DecisionKind.Map
             && !hasTravelEvent
+            && !openedMapViaProceed
+            && !isUnlockedReopenMap
             && (r.MapPeek
                 || _inMapPeek
                 || (_askedOpen && _askedKind != DecisionKind.Map && InputLog.Events.Count == 0));
@@ -1386,34 +1453,205 @@ public sealed class AdvisorLoop : IDisposable
         _askedByAi = false;
         if (isSelect)
         {
+            bool cancelledBackToParent = !byAi
+                && !_askedSelection!.Prompt.IsOpen
+                && _pendingParentToken != null
+                && ReferenceEquals(_pendingParentToken, _askedSelection.Prompt)
+                && action >= 0 && action < _asked.Count && _asked[action].Verb == Verb.Cancel;
+            if (cancelledBackToParent)
+            {
+                // Hand-cancelled out of a cancelable sub-selection (e.g. Rest -> Smith -> Cancel back to Rest):
+                // reset server CycleBan/history so the explored parent option keeps its original model probability weights.
+                _prevAction = -1;
+                _prevStepId = -1;
+                _pendingParentToken = null;
+            }
+            else if (!_askedSelection!.Prompt.IsOpen && ReferenceEquals(_pendingParentToken, _askedSelection.Prompt))
+            {
+                _pendingParentToken = null;
+            }
             ScoreCardSelection(now, action, byAi);
             if (!_askedSelection!.Prompt.IsOpen && ReferenceEquals(_activeSelectPrompt, _askedSelection.Prompt))
             {
                 _activeSelectPrompt = null;
             }
         }
-        else if (byAi)
+        else
         {
-            // The advisor itself played this step: clear any stale selection session and never measure AI against itself.
-            _fit.ClearPendingCardSelect();
-            _activeSelectPrompt = null;
-        }
-        else if (action >= 0)
-        {
-            _fit.RecordStep(
-                _askedInCombat ? FitDomain.Combat : FitDomain.Macro,
-                _askedFloor,
-                Labels.Kind(_askedKind),
-                _askedKind.ToString(),
-                action,
-                _askedReply,
-                _asked,
-                _askedLabels);
+            bool rewardStillPresent = false;
+            if (_askedKind == DecisionKind.CardReward && _pendingParentToken != null)
+            {
+                object parentToken = _pendingParentToken;
+                object? rewardRef = _pendingParentRewardRef;
+                _pendingParentToken = null;
+                _pendingParentRewardRef = null;
+
+                rewardStillPresent = rewardRef != null
+                    && now.State is ScanState.Ask or ScanState.Auto
+                    && now.Decision.Kind == DecisionKind.Reward
+                    && ContainsRewardRef(now.Decision.Actions, rewardRef);
+
+                if (action < 0 || rewardStillPresent)
+                {
+                    // Player pressed Back OR pressed Skip (in STS2, SkipCardRewardAlternative does NOT remove
+                    // the CardReward from NRewardsScreen — the player can reopen it anytime until leaving via Map).
+                    _fit.CancelPendingParent(parentToken);
+                    if (rewardStillPresent && action >= 0 && !byAi && rewardRef != null)
+                    {
+                        _fit.StageDeferredRewardSkip(
+                            rewardRef,
+                            _askedInCombat ? FitDomain.Combat : FitDomain.Macro,
+                            _askedFloor,
+                            Labels.Kind(_askedKind),
+                            _askedKind.ToString(),
+                            action,
+                            _askedReply,
+                            _asked,
+                            _askedLabels);
+                    }
+                    // Keep the Reward screen's original option weights free from CycleBan.
+                    _prevAction = -1;
+                    _prevStepId = -1;
+                }
+                else
+                {
+                    // CardReward was genuinely consumed (a card was picked or a consuming alternative like Singing Bowl).
+                    _fit.RemoveDeferredRewardSkip(rewardRef);
+                    _fit.CommitPendingParent(parentToken);
+                }
+            }
+
+            if (_askedKind == DecisionKind.Map)
+            {
+                if (action >= 0 && action < _asked.Count && _asked[action].Verb == Verb.Travel)
+                {
+                    // Irreversible point reached: travelling to the next map node commits any staged Proceed & skipped CardRewards.
+                    _fit.CommitPendingProceedAndDeferredSkips();
+                }
+                else if (now.Decision.Kind != DecisionKind.Map)
+                {
+                    // Closed map back to Reward / Shop / Rest / Event without travelling: cancel staged Proceed and reset CycleBan.
+                    _fit.CancelPendingProceed();
+                    _prevAction = -1;
+                    _prevStepId = -1;
+                }
+            }
+
+            if (byAi)
+            {
+                // The advisor itself played this step: clear any stale selection session and never measure AI against itself.
+                _fit.ClearPendingCardSelect();
+                _activeSelectPrompt = null;
+                _pendingParentToken = null;
+                _pendingParentRewardRef = null;
+            }
+            else if (action >= 0 && !rewardStillPresent)
+            {
+                bool openedCancelableSelect = now.State == ScanState.Ask
+                    && now.Decision.Kind == DecisionKind.CardSelect
+                    && now.Decision.Context is CardSelectContext csc
+                    && csc.Cancelable
+                    && now.Selection != null;
+                bool openedBackableCardReward = _askedKind == DecisionKind.Reward
+                    && now.State == ScanState.Ask
+                    && now.Decision.Kind == DecisionKind.CardReward;
+                bool openedBackableMapViaProceed = _askedKind != DecisionKind.Map
+                    && action < _asked.Count
+                    && _asked[action].Verb == Verb.Proceed
+                    && now.State is ScanState.Ask or ScanState.Auto
+                    && now.Decision.Kind == DecisionKind.Map;
+
+                if (openedCancelableSelect)
+                {
+                    _pendingParentToken = now.Selection!.Prompt;
+                    _pendingParentRewardRef = null;
+                    _fit.StageParentDecision(
+                        now.Selection.Prompt,
+                        _askedInCombat ? FitDomain.Combat : FitDomain.Macro,
+                        _askedFloor,
+                        Labels.Kind(_askedKind),
+                        _askedKind.ToString(),
+                        action,
+                        _askedReply,
+                        _asked,
+                        _askedLabels);
+                }
+                else if (openedBackableCardReward)
+                {
+                    object? rewardToken = MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance?.Peek() as object
+                        ?? now.Decision.Context;
+                    object? rewardRef = action < _asked.Count ? _asked[action].Source.Object : null;
+                    if (rewardToken != null)
+                    {
+                        _pendingParentToken = rewardToken;
+                        _pendingParentRewardRef = rewardRef;
+                        _fit.StageParentDecision(
+                            rewardToken,
+                            _askedInCombat ? FitDomain.Combat : FitDomain.Macro,
+                            _askedFloor,
+                            Labels.Kind(_askedKind),
+                            _askedKind.ToString(),
+                            action,
+                            _askedReply,
+                            _asked,
+                            _askedLabels,
+                            rewardRef);
+                    }
+                    else
+                    {
+                        _fit.RecordStep(
+                            _askedInCombat ? FitDomain.Combat : FitDomain.Macro,
+                            _askedFloor,
+                            Labels.Kind(_askedKind),
+                            _askedKind.ToString(),
+                            action,
+                            _askedReply,
+                            _asked,
+                            _askedLabels);
+                    }
+                }
+                else if (openedBackableMapViaProceed)
+                {
+                    _fit.StagePendingProceed(
+                        _askedInCombat ? FitDomain.Combat : FitDomain.Macro,
+                        _askedFloor,
+                        Labels.Kind(_askedKind),
+                        _askedKind.ToString(),
+                        action,
+                        _askedReply,
+                        _asked,
+                        _askedLabels);
+                }
+                else
+                {
+                    _fit.RecordStep(
+                        _askedInCombat ? FitDomain.Combat : FitDomain.Macro,
+                        _askedFloor,
+                        Labels.Kind(_askedKind),
+                        _askedKind.ToString(),
+                        action,
+                        _askedReply,
+                        _asked,
+                        _askedLabels);
+                }
+            }
         }
         if (_cfg.LogDecisions)
         {
             DecisionLog(action);
         }
+    }
+
+    private static bool ContainsRewardRef(IReadOnlyList<LegalAction> actions, object rewardRef)
+    {
+        for (int i = 0; i < actions.Count; i++)
+        {
+            if (actions[i].Source.Kind == RefKind.Reward && ReferenceEquals(actions[i].Source.Object, rewardRef))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private int SelectionStep(ScanResult now)
