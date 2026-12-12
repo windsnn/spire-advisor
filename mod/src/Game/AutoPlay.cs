@@ -69,6 +69,7 @@ public sealed class AutoPlay
     private double _lastExecMs;
     private long _lastExecScanGen = -1;
     private long _failedBeforeExec;
+    private long _cancelledBeforeExec;
     private bool _awaitingExecOutcome;
     private bool _lastAttemptCountedFailure;
     private int _consecutiveFailures;
@@ -328,7 +329,12 @@ public sealed class AutoPlay
         {
             _awaitingExecOutcome = false;
             loop.RequestImmediateScan();
-            if (Assist.Failed > _failedBeforeExec)
+            if (Assist.Cancelled > _cancelledBeforeExec)
+            {
+                _lastExecSig = 0;
+                _lastAttemptCountedFailure = false;
+            }
+            else if (Assist.Failed > _failedBeforeExec)
             {
                 _consecutiveFailures++;
                 _lastAttemptCountedFailure = true;
@@ -380,24 +386,14 @@ public sealed class AutoPlay
         }
         _simpleCardsViewSeenMs = -1;
 
-        // Never double-fire on a stale LastScan before Scanner has run a fresh Step().
-        if (loop.ScanGeneration == _lastExecScanGen)
-        {
-            return;
-        }
-
-        ScanResult? scan = loop.LastScan;
-        if (scan == null || scan.State is ScanState.NoRun or ScanState.Multiplayer or ScanState.Busy)
-        {
-            _pendingSig = 0;
-            return;
-        }
-
-        Decision d = scan.Decision;
-
-        // Ancient dialogue (e.g. Neow) fast advance: click the dialogue hitbox with short ~350ms pacing
-        // WITHOUT recording _lastExecSig so multi-line introductions never stall for DoubleClickGuardMs per line.
-        if (d.Kind == DecisionKind.Event
+        // Ancient dialogue (e.g. Neow) fast advance: runs even while Scanner marks dialogue as Busy("event dialogue"),
+        // with short ~350ms pacing WITHOUT recording _lastExecSig so multi-line introductions never stall.
+        if (run.CurrentRoom is MegaCrit.Sts2.Core.Rooms.EventRoom
+            && NModalContainer.Instance?.OpenModal == null
+            && NCapstoneContainer.Instance?.InUse != true
+            && !RunManager.Instance.IsPaused
+            && !RunManager.Instance.IsChangingRooms
+            && NOverlayStack.Instance?.Peek() == null
             && NRun.Instance?.EventRoom is NEventRoom evRoom && GodotObject.IsInstanceValid(evRoom)
             && evRoom.Layout is NAncientEventLayout anc && GodotObject.IsInstanceValid(anc)
             && anc._dialogueHitbox is NClickableControl hit && GodotObject.IsInstanceValid(hit)
@@ -412,6 +408,21 @@ public sealed class AutoPlay
             }
             return;
         }
+
+        // Never double-fire on a stale LastScan before Scanner has run a fresh Step().
+        if (loop.ScanGeneration == _lastExecScanGen)
+        {
+            return;
+        }
+
+        ScanResult? scan = loop.LastScan;
+        if (scan == null || scan.State is ScanState.NoRun or ScanState.Multiplayer or ScanState.Busy)
+        {
+            _pendingSig = 0;
+            return;
+        }
+
+        Decision d = scan.Decision;
 
         int targetRow;
         bool isAuto = scan.State == ScanState.Auto;
@@ -510,14 +521,14 @@ public sealed class AutoPlay
         _lastExecMs = nowMs;
         _lastExecScanGen = loop.ScanGeneration;
         _failedBeforeExec = Assist.Failed;
+        _cancelledBeforeExec = Assist.Cancelled;
         _awaitingExecOutcome = true;
         _lastAttemptCountedFailure = false;
         _pendingSig = 0;
         _lastHumanMouseMoveMs = -10000;
         _lastClearedHoverControl = null;
         Log.Info($"autoplay click: {d.Kind}{(isAuto ? "/auto" : "")} -> {_plannedLabel}");
-        loop.NoteAiAction();
-        Assist.Apply(d, targetRow);
+        loop.DispatchAiAction(d, targetRow, loop.DecisionHash);
         loop.RequestImmediateScan();
     }
 

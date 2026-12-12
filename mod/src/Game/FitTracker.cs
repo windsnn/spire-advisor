@@ -1,32 +1,37 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Nodes;
+using SpireHost.Driver;
 
 namespace SpireAdvisor.Game;
 
 /// <summary>
-/// Agreement between the player's own choices and the model's policy, one entry per decision point.
+/// Two disjoint evaluation domains for player/model agreement:
+/// <list type="bullet">
+///   <item><see cref="Combat"/>: all non-forced decisions during combat (card plays, combat potions, end turn, and in-combat card selections).</item>
+///   <item><see cref="Macro"/>: all non-forced decisions outside combat (map, rewards, card rewards, shop, rest, events, treasure, bundles, crystal sphere, and out-of-combat card selections).</item>
+/// </list>
 /// </summary>
-/// <remarks>
-/// Entries are keyed by the identity of the decision point (kind + floor + the room/prompt it belongs to), not by the
-/// individual click. Re-asking the same point (skip a card reward and come back, re-open a reward screen, replay a
-/// selection) therefore REPLACES its entry instead of adding a second sample, so the number always reflects where the
-/// player finally landed. A card-select prompt is scored once, when the prompt completes, never per tick of a candidate.
+public enum FitDomain
+{
+    Macro = 0,
+    Combat = 1,
+}
+
+/// <summary>
+/// Unified player-vs-model agreement tracker.
 /// <para>
-/// Each entry is scored as the probability mass of the set actually taken divided by the mass of the best set of the
-/// same size (<c>Σp(chosen) / Σp(top |k|)</c>). For a single choice this is exactly the relative score
-/// <c>exp(Δlogit)</c>; for a multi-pick screen it makes the ORDER of the picks irrelevant, which is what matters when a
-/// reward list or a shop is consumed.
+/// Every non-forced decision point (after excluding single-action/AutoGold frames, peek frames, AI-assisted F9/F10 actions,
+/// and decisions collapsing to &lt;= 1 unbanned canonical option) is evaluated on the exact same probability-mass basis:
+/// <c>score = p_chosen / p_best</c>, weighted by normalized Shannon certainty <c>0.15 + 0.85 * (1 - entropy_norm)</c>.
 /// </para>
-/// <para>
-/// The weight of an entry is the model's certainty: entropy normalised by a uniform choice over the same N options, so
-/// a sharp policy over a wide screen counts almost fully and a coin flip counts for <see cref="MinWeight"/>.
-/// </para>
-/// </remarks>
+/// </summary>
 public sealed class FitTracker
 {
     /// <summary>One scored decision point, kept for the HUD tooltip's "biggest disagreements" list.</summary>
     public readonly struct WorstStep
     {
+        public readonly FitDomain Domain;
         public readonly double Score;
         public readonly int Floor;
         public readonly string Kind;
@@ -35,8 +40,9 @@ public sealed class FitTracker
         public readonly double TopProb;
         public readonly double ChosenProb;
 
-        public WorstStep(double score, int floor, string kind, string chosen, string top, double topProb, double chosenProb)
+        public WorstStep(FitDomain domain, double score, int floor, string kind, string chosen, string top, double topProb, double chosenProb)
         {
+            Domain = domain;
             Score = score;
             Floor = floor;
             Kind = kind;
@@ -47,34 +53,124 @@ public sealed class FitTracker
         }
     }
 
+    public readonly struct CanonicalOption
+    {
+        public readonly string Label;
+        public readonly double Prob;
+        public readonly double MatchScore;
+        public readonly bool IsStop;
+        public readonly int PrimaryRow;
+        public readonly int Ordinal;
+
+        public CanonicalOption(string label, double prob, double matchScore, bool isStop, int primaryRow, int ordinal)
+        {
+            Label = label;
+            Prob = prob;
+            MatchScore = matchScore;
+            IsStop = isStop;
+            PrimaryRow = primaryRow;
+            Ordinal = ordinal;
+        }
+    }
+
+    public readonly struct CanonicalFrame
+    {
+        public readonly IReadOnlyList<CanonicalOption> Options;
+        public readonly IReadOnlyDictionary<int, int> RowToCanonical;
+        public readonly double EntropyNorm;
+        public readonly double Weight;
+        public readonly int TopIndex;
+        public readonly string TopLabel;
+        public readonly double TopProb;
+
+        public bool IsDecision => Options != null && Options.Count >= 2 && TopProb > 0.0;
+
+        public CanonicalFrame(
+            IReadOnlyList<CanonicalOption> options,
+            IReadOnlyDictionary<int, int> rowToCanonical,
+            double entropyNorm,
+            double weight,
+            int topIndex,
+            string topLabel,
+            double topProb)
+        {
+            Options = options;
+            RowToCanonical = rowToCanonical;
+            EntropyNorm = entropyNorm;
+            Weight = weight;
+            TopIndex = topIndex;
+            TopLabel = topLabel;
+            TopProb = topProb;
+        }
+    }
+
     private sealed class Entry
     {
+        public FitDomain Domain;
         public double Score;
         public double Weight;
         public int Floor;
         public string Kind = "";
-        public bool IsCombat;
         public string Chosen = "";
         public string Top = "";
         public double TopProb;
         public double ChosenProb;
     }
 
+    private sealed class CardSelectStep
+    {
+        public double Score;
+        public double Weight;
+        public string ChosenLabel = "";
+        public double ChosenProb;
+        public string TopLabel = "";
+        public double TopProb;
+        public int PickedCountBefore;
+    }
+
+    private sealed class PickedCardRecord
+    {
+        public object? CardRef;
+        public int Ordinal;
+        public CardSelectStep? Step;
+    }
+
+    private sealed class CardSelectSession
+    {
+        public object Token = null!;
+        public FitDomain Domain;
+        public int Floor;
+        public string KindLabel = "";
+        public string Key = "";
+        public bool TaintedByAi;
+        public readonly List<PickedCardRecord> NetPicks = new List<PickedCardRecord>(8);
+        public CardSelectStep? TerminalStep;
+        public IReadOnlyList<string>? FinalFallbackLabels;
+    }
+
     private const int MaxWorst = 3;
-    private const int MaxEntries = 512;
+    private const int MaxEntries = 4096;
     private const double MinWeight = 0.15;
+    private const double MaxWeight = 2.0;
 
     private readonly Dictionary<string, Entry> _entries = new Dictionary<string, Entry>(StringComparer.Ordinal);
-    private readonly List<string> _order = new List<string>(64);
+    private readonly List<string> _order = new List<string>(128);
+    private readonly Dictionary<int, int> _floorSeq = new Dictionary<int, int>();
     private readonly object _lock = new object();
 
-    /// <summary>Number of scored decision points in this run.</summary>
+    private object? _lastRunToken;
+    private object? _lastCombatToken;
+    private ulong _seed;
+    private int _lastFloor;
+    private int _lastEpisode = -1;
+    private int _lastCombatRound;
+    private CardSelectSession? _cardSelect;
+
     public int Count
     {
         get { lock (_lock) { return _entries.Count; } }
     }
 
-    /// <summary>How many of them ended exactly on the model's preferred pick(s).</summary>
     public int Perfect
     {
         get
@@ -100,191 +196,816 @@ public sealed class FitTracker
     }
 
     /// <summary>Entropy-weighted agreement in [0, 1], or null before the first scored decision.</summary>
-    public double? SyncRate
+    public double? SyncRate => ComputeSyncRate(null);
+
+    /// <summary>Combat tactical decisions (card plays, combat potions, end turn, in-combat card selects).</summary>
+    public int CombatCount => CountByDomain(FitDomain.Combat);
+
+    public int CombatPerfect => PerfectByDomain(FitDomain.Combat);
+
+    public double? CombatSyncRate => ComputeSyncRate(FitDomain.Combat);
+
+    /// <summary>Macro decisions (all non-combat non-forced decisions).</summary>
+    public int MacroCount => CountByDomain(FitDomain.Macro);
+
+    public int MacroPerfect => PerfectByDomain(FitDomain.Macro);
+
+    public double? MacroSyncRate => ComputeSyncRate(FitDomain.Macro);
+
+    /// <summary>True when both Combat and Macro domains have recorded decisions (so SyncRate uses a 50/50 balanced blend).</summary>
+    public bool HasBothDomains
     {
         get
         {
             lock (_lock)
             {
-                double sum = 0.0;
-                double wsum = 0.0;
+                bool hasCombat = false;
+                bool hasMacro = false;
                 foreach (Entry e in _entries.Values)
                 {
-                    sum += e.Weight * e.Score;
-                    wsum += e.Weight;
+                    if (e.Domain == FitDomain.Combat) hasCombat = true;
+                    else hasMacro = true;
+                    if (hasCombat && hasMacro) return true;
                 }
-                return wsum > 0.0 ? sum / wsum : (double?)null;
+                return false;
             }
         }
     }
 
-    /// <summary>Combat tactical decisions (card plays, potions, end turn).</summary>
-    public int CombatCount
+    /// <summary>True when a multi-step CardSelect session is currently open and waiting for completion.</summary>
+    public bool HasPendingCardSelect
     {
-        get
-        {
-            lock (_lock)
-            {
-                int n = 0;
-                foreach (Entry e in _entries.Values)
-                {
-                    if (e.IsCombat)
-                    {
-                        n++;
-                    }
-                }
-                return n;
-            }
-        }
+        get { lock (_lock) { return _cardSelect != null; } }
     }
 
-    public int CombatPerfect
+    public object? PendingCardSelectToken
     {
-        get
-        {
-            lock (_lock)
-            {
-                int n = 0;
-                foreach (Entry e in _entries.Values)
-                {
-                    if (e.IsCombat && e.Score >= 0.999)
-                    {
-                        n++;
-                    }
-                }
-                return n;
-            }
-        }
+        get { lock (_lock) { return _cardSelect?.Token; } }
     }
 
-    public double? CombatSyncRate
-    {
-        get
-        {
-            lock (_lock)
-            {
-                double sum = 0.0;
-                double wsum = 0.0;
-                foreach (Entry e in _entries.Values)
-                {
-                    if (e.IsCombat)
-                    {
-                        sum += e.Weight * e.Score;
-                        wsum += e.Weight;
-                    }
-                }
-                return wsum > 0.0 ? sum / wsum : (double?)null;
-            }
-        }
-    }
-
-    /// <summary>Macro / deckbuilding / pathing decisions (rewards, shop, cards, map, rest, events).</summary>
-    public int MacroCount
-    {
-        get
-        {
-            lock (_lock)
-            {
-                int n = 0;
-                foreach (Entry e in _entries.Values)
-                {
-                    if (!e.IsCombat)
-                    {
-                        n++;
-                    }
-                }
-                return n;
-            }
-        }
-    }
-
-    public int MacroPerfect
-    {
-        get
-        {
-            lock (_lock)
-            {
-                int n = 0;
-                foreach (Entry e in _entries.Values)
-                {
-                    if (!e.IsCombat && e.Score >= 0.999)
-                    {
-                        n++;
-                    }
-                }
-                return n;
-            }
-        }
-    }
-
-    public double? MacroSyncRate
-    {
-        get
-        {
-            lock (_lock)
-            {
-                double sum = 0.0;
-                double wsum = 0.0;
-                foreach (Entry e in _entries.Values)
-                {
-                    if (!e.IsCombat)
-                    {
-                        sum += e.Weight * e.Score;
-                        wsum += e.Weight;
-                    }
-                }
-                return wsum > 0.0 ? sum / wsum : (double?)null;
-            }
-        }
-    }
-
-    /// <summary>Up to three decision points the model was confident about and the player still left: ranked by weighted
-    /// regret (confidence x deviation), worst first.</summary>
+    /// <summary>Up to three decision points the model was confident about and the player diverged from, ensuring both Combat and Macro disagreements are represented when present.</summary>
     public IReadOnlyList<WorstStep> Worst
     {
         get
         {
             lock (_lock)
             {
-                List<Entry> worst = new List<Entry>(MaxWorst);
+                Entry? bestCombat = null;
+                double bestCombatRegret = -1.0;
+                Entry? bestMacro = null;
+                double bestMacroRegret = -1.0;
+
                 foreach (Entry e in _entries.Values)
                 {
                     if (e.Score >= 0.999)
                     {
                         continue;
                     }
-                    // Weighted regret: a confident policy the player went against matters far more than a step the model
-                    // itself was clueless about, which would otherwise flood the list with coin flips.
                     double regret = e.Weight * (1.0 - e.Score);
-                    int idx = worst.FindIndex(x => regret > x.Weight * (1.0 - x.Score));
-                    if (idx < 0)
+                    if (e.Domain == FitDomain.Combat)
                     {
-                        idx = worst.Count;
+                        if (regret > bestCombatRegret)
+                        {
+                            bestCombatRegret = regret;
+                            bestCombat = e;
+                        }
                     }
-                    if (idx >= MaxWorst)
+                    else
                     {
-                        continue;
-                    }
-                    worst.Insert(idx, e);
-                    if (worst.Count > MaxWorst)
-                    {
-                        worst.RemoveAt(worst.Count - 1);
+                        if (regret > bestMacroRegret)
+                        {
+                            bestMacroRegret = regret;
+                            bestMacro = e;
+                        }
                     }
                 }
+
+                List<Entry> worst = new List<Entry>(MaxWorst);
+                if (bestCombat != null) worst.Add(bestCombat);
+                if (bestMacro != null) worst.Add(bestMacro);
+
+                if (worst.Count < MaxWorst)
+                {
+                    List<Entry> extras = new List<Entry>();
+                    foreach (Entry e in _entries.Values)
+                    {
+                        if (e.Score >= 0.999 || ReferenceEquals(e, bestCombat) || ReferenceEquals(e, bestMacro))
+                        {
+                            continue;
+                        }
+                        extras.Add(e);
+                    }
+                    extras.Sort((a, b) => (b.Weight * (1.0 - b.Score)).CompareTo(a.Weight * (1.0 - a.Score)));
+                    for (int i = 0; i < extras.Count && worst.Count < MaxWorst; i++)
+                    {
+                        worst.Add(extras[i]);
+                    }
+                }
+
+                worst.Sort((a, b) => (b.Weight * (1.0 - b.Score)).CompareTo(a.Weight * (1.0 - a.Score)));
+
                 WorstStep[] result = new WorstStep[worst.Count];
                 for (int i = 0; i < worst.Count; i++)
                 {
                     Entry e = worst[i];
-                    result[i] = new WorstStep(e.Score, e.Floor, e.Kind, e.Chosen, e.Top, e.TopProb, e.ChosenProb);
+                    result[i] = new WorstStep(e.Domain, e.Score, e.Floor, e.Kind, e.Chosen, e.Top, e.TopProb, e.ChosenProb);
                 }
                 return result;
             }
         }
     }
 
-    /// <summary>Inserts or REPLACES the score of one decision point (same key = the same point revisited).</summary>
+    /// <summary>Resolves the evaluation domain strictly by whether the decision belongs to active combat.</summary>
+    public static FitDomain ResolveDomain(Decision d) =>
+        d.Kind == DecisionKind.Combat || (d.Context is CardSelectContext cs && cs.InCombat)
+            ? FitDomain.Combat
+            : FitDomain.Macro;
+
+    /// <summary>
+    /// Synchronizes run identity and prunes abandoned timelines (including floor-0 SL restarts, same-floor save/load
+    /// restarts via RunState reference change, and same-combat round rollbacks without misclassifying multi-fight floors).
+    /// </summary>
+    public void SyncRun(ulong seed, int floor, int episode, int combatRound = 0) =>
+        SyncRun(null, seed, floor, episode, null, combatRound);
+
+    public void SyncRun(object? runToken, ulong seed, int floor, int episode, object? combatToken = null, int combatRound = 0)
+    {
+        lock (_lock)
+        {
+            bool runInstanceChanged = runToken != null && _lastRunToken != null && !ReferenceEquals(runToken, _lastRunToken);
+            bool episodeChanged = episode != _lastEpisode;
+
+            if (seed != _seed)
+            {
+                _seed = seed;
+                ClearLocked();
+                _lastFloor = 0;
+                _lastEpisode = episode;
+                _lastCombatRound = 0;
+                _lastCombatToken = null;
+                _lastRunToken = runToken;
+            }
+            if (floor <= 0)
+            {
+                if (runInstanceChanged || episodeChanged)
+                {
+                    ClearLocked();
+                    _lastFloor = 0;
+                    _lastCombatRound = 0;
+                    _lastCombatToken = null;
+                }
+                _lastEpisode = episode;
+                if (runToken != null)
+                {
+                    _lastRunToken = runToken;
+                }
+                return;
+            }
+
+            bool floorMovedBack = floor < _lastFloor;
+            bool reloadedIntoSameOrEarlierFloor = (runInstanceChanged || episodeChanged)
+                && floor <= _lastFloor
+                && HasEntriesAtOrAboveFloorLocked(floor);
+
+            bool sameCombat = combatToken != null && _lastCombatToken != null && ReferenceEquals(combatToken, _lastCombatToken);
+            bool allowLegacyRoundCheck = combatToken == null && _lastCombatToken == null;
+            bool combatRolledBack = (sameCombat || allowLegacyRoundCheck)
+                && combatRound > 0
+                && _lastCombatRound > 0
+                && floor == _lastFloor
+                && combatRound < _lastCombatRound;
+
+            if (floorMovedBack || reloadedIntoSameOrEarlierFloor || combatRolledBack)
+            {
+                PruneAtOrAboveFloorLocked(floor);
+                _cardSelect = null;
+            }
+
+            _lastFloor = floor;
+            _lastEpisode = episode;
+            if (runToken != null)
+            {
+                _lastRunToken = runToken;
+            }
+            _lastCombatToken = combatToken;
+            _lastCombatRound = combatRound > 0 ? combatRound : 0;
+        }
+    }
+
+    public void Reset()
+    {
+        lock (_lock)
+        {
+            ClearLocked();
+            _seed = 0;
+            _lastFloor = 0;
+            _lastEpisode = -1;
+            _lastCombatRound = 0;
+            _lastRunToken = null;
+            _lastCombatToken = null;
+        }
+    }
+
+    /// <summary>
+    /// Discards any in-progress card-selection session (e.g. when a non-CardSelect AI step runs or run resets).
+    /// </summary>
+    public void ClearPendingCardSelect()
+    {
+        lock (_lock)
+        {
+            _cardSelect = null;
+        }
+    }
+
+    public void MarkCardSelectAiTainted(object promptToken)
+    {
+        lock (_lock)
+        {
+            if (_cardSelect != null && ReferenceEquals(_cardSelect.Token, promptToken))
+            {
+                _cardSelect.TaintedByAi = true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Collapses unbanned server actions into canonical options (identical visible label and score share their mass),
+    /// recovering the raw softmax distribution from logits whenever <c>ux_guard_event == "poison_lethal"</c>.
+    /// </summary>
+    public static CanonicalFrame BuildCanonicalFrame(
+        JsonObject? reply,
+        IReadOnlyList<LegalAction> actions,
+        IReadOnlyList<string> labels)
+    {
+        if (reply?["actions"] is not JsonArray acts || acts.Count == 0 || actions.Count == 0)
+        {
+            return default;
+        }
+
+        bool isPoisonLethal = string.Equals((string?)reply["ux_guard_event"], "poison_lethal", StringComparison.Ordinal);
+
+        List<(int Row, string Label, double Prob, double MatchScore, bool IsStop, int Ordinal)> raw =
+            new List<(int, string, double, double, bool, int)>(acts.Count);
+
+        double maxLogit = double.NegativeInfinity;
+        for (int i = 0; i < acts.Count; i++)
+        {
+            if (acts[i] is not JsonObject a || a["banned"]?.GetValue<bool>() == true)
+            {
+                continue;
+            }
+            if (a["row"] is not JsonValue rv || !rv.TryGetValue(out int row))
+            {
+                continue;
+            }
+            if (row < 0 || row >= actions.Count)
+            {
+                continue;
+            }
+
+            string label = row < labels.Count ? labels[row] : "#" + row;
+            double prob = Num(a["prob"]) ?? 0.0;
+            double logit = Num(a["logit"]) ?? 0.0;
+            double delta = Num(a["delta_logit"]) ?? 0.0;
+            if (isPoisonLethal && logit > maxLogit)
+            {
+                maxLogit = logit;
+            }
+
+            LegalAction act = actions[row];
+            bool isStop = act.Verb is Verb.Skip or Verb.Cancel or Verb.ConfirmSelection;
+            int ordinal = act.Verb == Verb.SelectCard ? act.Source.Index : -1;
+            double matchScore = isPoisonLethal ? logit : delta;
+            raw.Add((row, label, prob, matchScore, isStop, ordinal));
+        }
+
+        if (raw.Count <= 1)
+        {
+            return default;
+        }
+
+        if (isPoisonLethal)
+        {
+            double expSum = 0.0;
+            for (int i = 0; i < raw.Count; i++)
+            {
+                double e = Math.Exp(raw[i].MatchScore - maxLogit);
+                expSum += e;
+                var item = raw[i];
+                item.Prob = e;
+                raw[i] = item;
+            }
+            if (expSum <= 1e-12 || !double.IsFinite(expSum))
+            {
+                return default;
+            }
+            for (int i = 0; i < raw.Count; i++)
+            {
+                var item = raw[i];
+                item.Prob /= expSum;
+                raw[i] = item;
+            }
+        }
+
+        List<CanonicalOption> merged = new List<CanonicalOption>(raw.Count);
+        Dictionary<int, int> rowToCanon = new Dictionary<int, int>(raw.Count);
+        for (int i = 0; i < raw.Count; i++)
+        {
+            var r = raw[i];
+            int group = -1;
+            for (int j = 0; j < merged.Count; j++)
+            {
+                if (merged[j].IsStop == r.IsStop
+                    && string.Equals(merged[j].Label, r.Label, StringComparison.Ordinal)
+                    && Math.Abs(merged[j].MatchScore - r.MatchScore) < 1e-5)
+                {
+                    group = j;
+                    break;
+                }
+            }
+            if (group >= 0)
+            {
+                CanonicalOption prev = merged[group];
+                merged[group] = new CanonicalOption(
+                    prev.Label,
+                    prev.Prob + r.Prob,
+                    prev.MatchScore,
+                    prev.IsStop,
+                    prev.PrimaryRow,
+                    prev.Ordinal >= 0 ? prev.Ordinal : r.Ordinal);
+                rowToCanon[r.Row] = group;
+            }
+            else
+            {
+                int idx = merged.Count;
+                merged.Add(new CanonicalOption(r.Label, r.Prob, r.MatchScore, r.IsStop, r.Row, r.Ordinal));
+                rowToCanon[r.Row] = idx;
+            }
+        }
+
+        if (merged.Count <= 1)
+        {
+            return default;
+        }
+
+        double totalProb = 0.0;
+        for (int i = 0; i < merged.Count; i++)
+        {
+            totalProb += merged[i].Prob;
+        }
+        if (totalProb <= 1e-12 || !double.IsFinite(totalProb))
+        {
+            return default;
+        }
+        if (Math.Abs(totalProb - 1.0) > 1e-6)
+        {
+            for (int i = 0; i < merged.Count; i++)
+            {
+                CanonicalOption o = merged[i];
+                merged[i] = new CanonicalOption(o.Label, o.Prob / totalProb, o.MatchScore, o.IsStop, o.PrimaryRow, o.Ordinal);
+            }
+        }
+
+        int topIdx = 0;
+        double topProb = -1.0;
+        string topLabel = "";
+        double shannon = 0.0;
+        for (int i = 0; i < merged.Count; i++)
+        {
+            double p = merged[i].Prob;
+            if (p > topProb)
+            {
+                topProb = p;
+                topIdx = i;
+                topLabel = merged[i].Label;
+            }
+            if (p > 1e-12)
+            {
+                shannon -= p * Math.Log(p);
+            }
+        }
+        if (topProb <= 0.0)
+        {
+            return default;
+        }
+
+        double entropyNorm = Math.Clamp(shannon / Math.Log(merged.Count), 0.0, 1.0);
+        double weight = MinWeight + (1.0 - MinWeight) * (1.0 - entropyNorm);
+        return new CanonicalFrame(merged, rowToCanon, entropyNorm, weight, topIdx, topLabel, topProb);
+    }
+
+    /// <summary>
+    /// Scores any single-step decision (all combat actions and all non-CardSelect macro actions, as well as instant single-pick CardSelects).
+    /// </summary>
+    public bool RecordStep(
+        FitDomain domain,
+        int floor,
+        string kindLabel,
+        string kindCode,
+        int chosenRow,
+        JsonObject? reply,
+        IReadOnlyList<LegalAction> actions,
+        IReadOnlyList<string> labels)
+    {
+        if (chosenRow < 0)
+        {
+            return false;
+        }
+        CanonicalFrame frame = BuildCanonicalFrame(reply, actions, labels);
+        if (!frame.IsDecision || !frame.RowToCanonical.TryGetValue(chosenRow, out int canonIdx))
+        {
+            return false;
+        }
+        CanonicalOption chosen = frame.Options[canonIdx];
+        double score = Math.Clamp(chosen.Prob / frame.TopProb, 0.0, 1.0);
+        double weight = ApplyStrategicWeight(domain, kindCode, frame.Weight);
+        lock (_lock)
+        {
+            string key = NextKeyLocked(domain, kindCode, floor);
+            PutEntryLocked(key, domain, score, weight, floor, kindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb);
+        }
+        return true;
+    }
+
+    private static double ApplyStrategicWeight(FitDomain domain, string kindCode, double baseWeight)
+    {
+        if (domain == FitDomain.Macro && kindCode is nameof(DecisionKind.Map) or nameof(DecisionKind.CardReward) or nameof(DecisionKind.Treasure) or nameof(DecisionKind.Bundle) or nameof(DecisionKind.CardSelect))
+        {
+            return Math.Clamp(baseWeight * 1.5, MinWeight, MaxWeight);
+        }
+        return baseWeight;
+    }
+
+    /// <summary>
+    /// Handles a resolved frame of a CardSelect prompt using a unified net-committed-path model:
+    /// <list type="bullet">
+    ///   <item>Tracks the exact stack of currently selected cards so unchecked/cancelled exploratory clicks are pruned cleanly.</item>
+    ///   <item>Evaluates each net committed action (SelectCard / ConfirmSelection / Skip / Cancel) on its own step's <see cref="CanonicalFrame"/>, avoiding step-0 freezing bias, Skip-in-pool corruption, and duplicate-card ordinal loss.</item>
+    ///   <item>Aggregates the net path by weighted arithmetic mean into one decision point without exponential multi-pick decay.</item>
+    /// </list>
+    /// </summary>
+    public void HandleCardSelect(
+        object promptToken,
+        bool promptIsOpen,
+        bool byAi,
+        FitDomain domain,
+        int floor,
+        string kindLabel,
+        int chosenRow,
+        int pickedBeforeCount,
+        IReadOnlyList<int>? optionCounts,
+        JsonObject? reply,
+        IReadOnlyList<LegalAction> actions,
+        IReadOnlyList<string> labels,
+        IReadOnlyList<int>? finalOrdinals = null,
+        IReadOnlyList<string>? finalFallbackLabels = null,
+        IReadOnlyList<object>? pickedAfterCards = null)
+    {
+        _ = optionCounts;
+        lock (_lock)
+        {
+            CardSelectSession? session = _cardSelect;
+            if (session != null && !ReferenceEquals(session.Token, promptToken))
+            {
+                session = null;
+                _cardSelect = null;
+            }
+
+            Verb chosenVerb = chosenRow >= 0 && chosenRow < actions.Count ? actions[chosenRow].Verb : (Verb)(-1);
+            CardSelectStep? step = TryBuildCardSelectStep(chosenRow, pickedBeforeCount, reply, actions, labels);
+
+            if (promptIsOpen)
+            {
+                if (session == null)
+                {
+                    session = new CardSelectSession
+                    {
+                        Token = promptToken,
+                        Domain = domain,
+                        Floor = floor,
+                        KindLabel = kindLabel,
+                        Key = NextKeyLocked(domain, nameof(DecisionKind.CardSelect), floor),
+                    };
+                    _cardSelect = session;
+                }
+                if (byAi)
+                {
+                    session.TaintedByAi = true;
+                    return;
+                }
+                if (session.TaintedByAi)
+                {
+                    return;
+                }
+
+                if (pickedAfterCards != null)
+                {
+                    SyncNetPicks(session, pickedAfterCards, chosenVerb, step);
+                }
+                else if (chosenVerb == Verb.SelectCard)
+                {
+                    int ord = actions[chosenRow].Source.Index;
+                    session.NetPicks.Add(new PickedCardRecord
+                    {
+                        CardRef = actions[chosenRow].Source.Object,
+                        Ordinal = ord,
+                        Step = step,
+                    });
+                }
+
+                if (chosenVerb == Verb.ConfirmSelection)
+                {
+                    session.TerminalStep = step;
+                }
+                else if (chosenVerb == Verb.SelectCard || (pickedAfterCards != null && pickedAfterCards.Count < session.NetPicks.Count))
+                {
+                    session.TerminalStep = null;
+                }
+                return;
+            }
+
+            // Prompt just completed / closed.
+            _cardSelect = null;
+            if (byAi || (session != null && session.TaintedByAi))
+            {
+                return;
+            }
+
+            if (session == null)
+            {
+                // Instant single-click selection prompt (e.g. ChooseACard / HandUpgrade, or single-step Skip/Cancel).
+                if (step != null)
+                {
+                    double weight = ApplyStrategicWeight(domain, nameof(DecisionKind.CardSelect), step.Weight);
+                    string key = NextKeyLocked(domain, nameof(DecisionKind.CardSelect), floor);
+                    PutEntryLocked(key, domain, step.Score, weight, floor, kindLabel, step.ChosenLabel, step.ChosenProb, step.TopLabel, step.TopProb);
+                }
+                return;
+            }
+
+            if (finalFallbackLabels != null && finalFallbackLabels.Count > 0)
+            {
+                session.FinalFallbackLabels = finalFallbackLabels;
+            }
+
+            if (chosenVerb is Verb.Skip or Verb.Cancel)
+            {
+                session.NetPicks.Clear();
+                session.TerminalStep = step;
+            }
+            else if (chosenVerb == Verb.ConfirmSelection)
+            {
+                // Preserve NetPicks unless final card list genuinely shrank/changed count unexpectedly.
+                if (pickedAfterCards != null && pickedAfterCards.Count != session.NetPicks.Count)
+                {
+                    SyncNetPicks(session, pickedAfterCards, chosenVerb, null);
+                }
+                session.TerminalStep = step;
+            }
+            else if (pickedAfterCards != null)
+            {
+                SyncNetPicks(session, pickedAfterCards, chosenVerb, chosenVerb == Verb.SelectCard ? step : null);
+            }
+            else if (chosenVerb == Verb.SelectCard)
+            {
+                int ord = actions[chosenRow].Source.Index;
+                session.NetPicks.Add(new PickedCardRecord
+                {
+                    CardRef = actions[chosenRow].Source.Object,
+                    Ordinal = ord,
+                    Step = step,
+                });
+            }
+            else if (finalOrdinals != null && finalOrdinals.Count == 0)
+            {
+                session.NetPicks.Clear();
+            }
+
+            CommitCardSelectLocked(session);
+        }
+    }
+
+    /// <summary>
+    /// Completes and scores a pending CardSelect session whose prompt has closed (e.g. after a single-option Auto
+    /// ConfirmSelection click when EffMin &lt; EffMax &amp;&amp; NeedConfirm == true).
+    /// </summary>
+    public void FinalizeCardSelectIfClosed(object promptToken, IReadOnlyList<object>? finalCards, IReadOnlyList<string>? finalLabels)
+    {
+        lock (_lock)
+        {
+            CardSelectSession? session = _cardSelect;
+            if (session == null || !ReferenceEquals(session.Token, promptToken))
+            {
+                return;
+            }
+            _cardSelect = null;
+            if (session.TaintedByAi)
+            {
+                return;
+            }
+            if (finalLabels != null && finalLabels.Count > 0)
+            {
+                session.FinalFallbackLabels = finalLabels;
+            }
+            if (finalCards != null && finalCards.Count == 0)
+            {
+                session.NetPicks.Clear();
+            }
+            else if (finalCards != null && finalCards.Count != session.NetPicks.Count)
+            {
+                SyncNetPicks(session, finalCards, Verb.ConfirmSelection, null);
+            }
+            CommitCardSelectLocked(session);
+        }
+    }
+
+    private static CardSelectStep? TryBuildCardSelectStep(
+        int chosenRow,
+        int pickedBeforeCount,
+        JsonObject? reply,
+        IReadOnlyList<LegalAction> actions,
+        IReadOnlyList<string> labels)
+    {
+        if (chosenRow < 0 || chosenRow >= actions.Count || reply == null)
+        {
+            return null;
+        }
+        CanonicalFrame frame = BuildCanonicalFrame(reply, actions, labels);
+        if (!frame.IsDecision || !frame.RowToCanonical.TryGetValue(chosenRow, out int canonIdx))
+        {
+            return null;
+        }
+        CanonicalOption chosen = frame.Options[canonIdx];
+        double score = Math.Clamp(chosen.Prob / frame.TopProb, 0.0, 1.0);
+        return new CardSelectStep
+        {
+            Score = score,
+            Weight = frame.Weight,
+            ChosenLabel = chosen.Label,
+            ChosenProb = chosen.Prob,
+            TopLabel = frame.TopLabel,
+            TopProb = frame.TopProb,
+            PickedCountBefore = pickedBeforeCount,
+        };
+    }
+
+    private static void SyncNetPicks(
+        CardSelectSession session,
+        IReadOnlyList<object> pickedAfterCards,
+        Verb chosenVerb,
+        CardSelectStep? selectStep)
+    {
+        // Keep previously recorded picks that still exist in pickedAfterCards (matched by object reference).
+        bool[] matchedAfter = new bool[pickedAfterCards.Count];
+        List<PickedCardRecord> kept = new List<PickedCardRecord>(pickedAfterCards.Count);
+
+        for (int i = 0; i < session.NetPicks.Count; i++)
+        {
+            PickedCardRecord rec = session.NetPicks[i];
+            if (rec.CardRef == null)
+            {
+                continue;
+            }
+            int foundIdx = -1;
+            for (int j = 0; j < pickedAfterCards.Count; j++)
+            {
+                if (!matchedAfter[j] && ReferenceEquals(pickedAfterCards[j], rec.CardRef))
+                {
+                    foundIdx = j;
+                    break;
+                }
+            }
+            if (foundIdx >= 0)
+            {
+                matchedAfter[foundIdx] = true;
+                kept.Add(rec);
+            }
+        }
+
+        int addedCount = 0;
+        for (int j = 0; j < pickedAfterCards.Count; j++)
+        {
+            if (!matchedAfter[j])
+            {
+                addedCount++;
+            }
+        }
+
+        CardSelectStep? stepForNew = addedCount == 1 && chosenVerb == Verb.SelectCard ? selectStep : null;
+        for (int j = 0; j < pickedAfterCards.Count; j++)
+        {
+            if (!matchedAfter[j])
+            {
+                kept.Add(new PickedCardRecord
+                {
+                    CardRef = pickedAfterCards[j],
+                    Ordinal = -1,
+                    Step = stepForNew,
+                });
+            }
+        }
+
+        session.NetPicks.Clear();
+        session.NetPicks.AddRange(kept);
+    }
+
+    private void CommitCardSelectLocked(CardSelectSession session)
+    {
+        List<CardSelectStep> steps = new List<CardSelectStep>(session.NetPicks.Count + 1);
+        for (int i = 0; i < session.NetPicks.Count; i++)
+        {
+            CardSelectStep? s = session.NetPicks[i].Step;
+            if (s != null)
+            {
+                steps.Add(s);
+            }
+        }
+        if (session.TerminalStep != null)
+        {
+            steps.Add(session.TerminalStep);
+        }
+        if (steps.Count == 0)
+        {
+            return;
+        }
+
+        double wSum = 0.0;
+        double wsSum = 0.0;
+        CardSelectStep worst = steps[0];
+        double worstRegret = -1.0;
+        for (int i = 0; i < steps.Count; i++)
+        {
+            CardSelectStep s = steps[i];
+            wSum += s.Weight;
+            wsSum += s.Weight * s.Score;
+            double regret = s.Weight * (1.0 - s.Score);
+            if (regret > worstRegret)
+            {
+                worstRegret = regret;
+                worst = s;
+            }
+        }
+        if (wSum <= 1e-12)
+        {
+            return;
+        }
+
+        double finalScore = Math.Clamp(wsSum / wSum, 0.0, 1.0);
+        double avgWeight = ApplyStrategicWeight(session.Domain, nameof(DecisionKind.CardSelect), wSum / steps.Count);
+
+        string outChosenLabel;
+        double outChosenProb;
+        string outTopLabel;
+        double outTopProb;
+
+        if (steps.Count == 1)
+        {
+            outChosenLabel = steps[0].ChosenLabel;
+            outChosenProb = steps[0].ChosenProb;
+            outTopLabel = steps[0].TopLabel;
+            outTopProb = steps[0].TopProb;
+        }
+        else if (finalScore < 0.999 && worst.Score < 0.999)
+        {
+            bool zh = Decisions.Labels.Chinese;
+            string prefix = zh ? $"已选{worst.PickedCountBefore}张时·" : $"at {worst.PickedCountBefore} picked · ";
+            outChosenLabel = prefix + worst.ChosenLabel;
+            outChosenProb = worst.ChosenProb;
+            outTopLabel = worst.TopLabel;
+            outTopProb = worst.TopProb;
+        }
+        else if (session.FinalFallbackLabels != null && session.FinalFallbackLabels.Count > 0)
+        {
+            outChosenLabel = string.Join(" + ", session.FinalFallbackLabels);
+            outTopLabel = outChosenLabel;
+            outChosenProb = worst.ChosenProb;
+            outTopProb = worst.TopProb;
+        }
+        else
+        {
+            outChosenLabel = worst.ChosenLabel;
+            outChosenProb = worst.ChosenProb;
+            outTopLabel = worst.TopLabel;
+            outTopProb = worst.TopProb;
+        }
+
+        PutEntryLocked(
+            session.Key,
+            session.Domain,
+            finalScore,
+            avgWeight,
+            session.Floor,
+            session.KindLabel,
+            outChosenLabel,
+            outChosenProb,
+            outTopLabel,
+            outTopProb);
+    }
+
+    /// <summary>Direct entry insertion (primarily for unit tests or custom synthetic recordings).</summary>
     public void Set(
         string key,
+        FitDomain domain,
         double score,
         double entropyNorm,
         int floor,
@@ -292,51 +1013,20 @@ public sealed class FitTracker
         string chosenLabel,
         double chosenProb,
         string topLabel,
-        double topProb,
-        bool isCombat = false)
+        double topProb)
     {
         if (string.IsNullOrEmpty(key))
         {
             return;
         }
-        double s = double.IsFinite(score) ? Math.Clamp(score, 0.0, 1.0) : 0.0;
         double h = double.IsFinite(entropyNorm) ? Math.Clamp(entropyNorm, 0.0, 1.0) : 0.0;
-
-        // Weight reflects certainty: when entropy is low (AI has a sharp, confident policy),
-        // decisions carry high diagnostic value (weight -> 1.0). When entropy is near 1.0 (AI is uncertain
-        // and uniform), weight drops towards MinWeight so coin-flip steps don't skew the metric.
-        Entry entry = new Entry
-        {
-            Score = s,
-            Weight = MinWeight + (1.0 - MinWeight) * (1.0 - h),
-            Floor = floor,
-            Kind = kind ?? "",
-            IsCombat = isCombat,
-            Chosen = chosenLabel ?? "",
-            ChosenProb = double.IsFinite(chosenProb) ? Math.Clamp(chosenProb, 0.0, 1.0) : 0.0,
-            Top = topLabel ?? "",
-            TopProb = double.IsFinite(topProb) ? Math.Clamp(topProb, 0.0, 1.0) : 0.0,
-        };
-
+        double weight = MinWeight + (1.0 - MinWeight) * (1.0 - h);
         lock (_lock)
         {
-            if (!_entries.ContainsKey(key))
-            {
-                _order.Add(key);
-                if (_order.Count > MaxEntries)
-                {
-                    _entries.Remove(_order[0]);
-                    _order.RemoveAt(0);
-                }
-            }
-            _entries[key] = entry;
+            PutEntryLocked(key, domain, score, weight, floor, kind, chosenLabel, chosenProb, topLabel, topProb);
         }
     }
 
-    /// <summary>
-    /// Drops every entry at or above <paramref name="floor"/>: used when the run moves backwards (a save/load back to
-    /// an earlier point) so the abandoned future never keeps counting.
-    /// </summary>
     public void PruneAtOrAboveFloor(int floor)
     {
         if (floor <= 0)
@@ -345,32 +1035,175 @@ public sealed class FitTracker
         }
         lock (_lock)
         {
-            List<string> dead = null!;
-            foreach (KeyValuePair<string, Entry> kv in _entries)
+            PruneAtOrAboveFloorLocked(floor);
+        }
+    }
+
+    private void PutEntryLocked(
+        string key,
+        FitDomain domain,
+        double score,
+        double weight,
+        int floor,
+        string kind,
+        string chosenLabel,
+        double chosenProb,
+        string topLabel,
+        double topProb)
+    {
+        Entry entry = new Entry
+        {
+            Domain = domain,
+            Score = double.IsFinite(score) ? Math.Clamp(score, 0.0, 1.0) : 0.0,
+            Weight = double.IsFinite(weight) ? Math.Clamp(weight, MinWeight, MaxWeight) : MinWeight,
+            Floor = floor,
+            Kind = kind ?? "",
+            Chosen = chosenLabel ?? "",
+            ChosenProb = double.IsFinite(chosenProb) ? Math.Clamp(chosenProb, 0.0, 1.0) : 0.0,
+            Top = topLabel ?? "",
+            TopProb = double.IsFinite(topProb) ? Math.Clamp(topProb, 0.0, 1.0) : 0.0,
+        };
+
+        if (!_entries.ContainsKey(key))
+        {
+            _order.Add(key);
+            if (_order.Count > MaxEntries)
             {
-                if (kv.Value.Floor >= floor)
-                {
-                    (dead ??= new List<string>()).Add(kv.Key);
-                }
+                _entries.Remove(_order[0]);
+                _order.RemoveAt(0);
             }
-            if (dead == null)
+        }
+        _entries[key] = entry;
+    }
+
+    private bool HasEntriesAtOrAboveFloorLocked(int floor)
+    {
+        foreach (Entry e in _entries.Values)
+        {
+            if (e.Floor >= floor)
             {
-                return;
+                return true;
             }
+        }
+        return false;
+    }
+
+    private void PruneAtOrAboveFloorLocked(int floor)
+    {
+        List<string>? dead = null;
+        foreach (KeyValuePair<string, Entry> kv in _entries)
+        {
+            if (kv.Value.Floor >= floor)
+            {
+                (dead ??= new List<string>()).Add(kv.Key);
+            }
+        }
+        if (dead != null)
+        {
             for (int i = 0; i < dead.Count; i++)
             {
                 _entries.Remove(dead[i]);
                 _order.Remove(dead[i]);
             }
         }
+        List<int>? deadFloors = null;
+        foreach (int f in _floorSeq.Keys)
+        {
+            if (f >= floor)
+            {
+                (deadFloors ??= new List<int>()).Add(f);
+            }
+        }
+        if (deadFloors != null)
+        {
+            for (int i = 0; i < deadFloors.Count; i++)
+            {
+                _floorSeq.Remove(deadFloors[i]);
+            }
+        }
     }
 
-    public void Reset()
+    private void ClearLocked()
+    {
+        _entries.Clear();
+        _order.Clear();
+        _floorSeq.Clear();
+        _cardSelect = null;
+    }
+
+    private int CountByDomain(FitDomain domain)
     {
         lock (_lock)
         {
-            _entries.Clear();
-            _order.Clear();
+            int n = 0;
+            foreach (Entry e in _entries.Values)
+            {
+                if (e.Domain == domain)
+                {
+                    n++;
+                }
+            }
+            return n;
         }
     }
+
+    private int PerfectByDomain(FitDomain domain)
+    {
+        lock (_lock)
+        {
+            int n = 0;
+            foreach (Entry e in _entries.Values)
+            {
+                if (e.Domain == domain && e.Score >= 0.999)
+                {
+                    n++;
+                }
+            }
+            return n;
+        }
+    }
+
+    private string NextKeyLocked(FitDomain domain, string kindCode, int floor)
+    {
+        _floorSeq.TryGetValue(floor, out int seq);
+        _floorSeq[floor] = seq + 1;
+        return $"{domain}|{kindCode}|{floor}|{seq}";
+    }
+
+    private double? ComputeSyncRate(FitDomain? filter)
+    {
+        lock (_lock)
+        {
+            if (filter.HasValue)
+            {
+                return ComputeDomainRateLocked(filter.Value);
+            }
+            double? combat = ComputeDomainRateLocked(FitDomain.Combat);
+            double? macro = ComputeDomainRateLocked(FitDomain.Macro);
+            if (combat.HasValue && macro.HasValue)
+            {
+                return 0.5 * combat.Value + 0.5 * macro.Value;
+            }
+            return combat ?? macro;
+        }
+    }
+
+    private double? ComputeDomainRateLocked(FitDomain domain)
+    {
+        double sum = 0.0;
+        double wsum = 0.0;
+        foreach (Entry e in _entries.Values)
+        {
+            if (e.Domain != domain)
+            {
+                continue;
+            }
+            sum += e.Weight * e.Score;
+            wsum += e.Weight;
+        }
+        return wsum > 0.0 ? sum / wsum : (double?)null;
+    }
+
+    private static double? Num(JsonNode? n) =>
+        n == null || n.GetValueKind() == System.Text.Json.JsonValueKind.Null ? null : (double)n;
 }

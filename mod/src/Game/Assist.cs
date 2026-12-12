@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Godot;
 using MegaCrit.Sts2.Core.Combat;
@@ -50,10 +51,39 @@ namespace SpireAdvisor.Game;
 public static class Assist
 {
     public static bool Running { get; private set; }
+    public static bool IsDispatchingInput { get; private set; }
 
-    public static long Applied, Failed;
+    public static long Applied, Failed, Cancelled;
 
-    public static void Apply(Decision d, int index)
+    private static CancellationTokenSource? _pendingCts;
+    private static long _generation;
+    private static bool _dispatchedCurrent;
+
+    /// <summary>
+    /// Cancels any in-flight async UI assist task before it injects an action (e.g. on reconnect, model switch,
+    /// protocol reset, or when the player preempts the decision state).
+    /// </summary>
+    public static void CancelPending(bool includeDispatched = false)
+    {
+        if (!includeDispatched && _dispatchedCurrent)
+        {
+            return;
+        }
+        _generation++;
+        _dispatchedCurrent = false;
+        Running = false;
+        CancellationTokenSource? cts = _pendingCts;
+        _pendingCts = null;
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            try { cts.Dispose(); } catch { }
+        }
+    }
+
+    public static void Apply(Decision d, int index) => Apply(d, index, null);
+
+    public static void Apply(Decision d, int index, Action? onDispatch)
     {
         if (Running)
         {
@@ -61,16 +91,25 @@ public static class Assist
         }
         LegalAction a = d.Actions[index];
         string label = Labels.Of(d, index);
+        CancelPending(includeDispatched: true);
+        CancellationTokenSource cts = new CancellationTokenSource();
+        _pendingCts = cts;
+        _dispatchedCurrent = false;
+        long gen = _generation;
         Running = true;
-        _ = Run(d.Kind, a, d.Context, label);
+        _ = Run(d.Kind, a, d.Context, label, gen, cts.Token, onDispatch);
     }
 
-    private static async Task Run(DecisionKind kind, LegalAction a, object? context, string label)
+    private static async Task Run(DecisionKind kind, LegalAction a, object? context, string label, long gen, CancellationToken ct, Action? onDispatch)
     {
         try
         {
-            bool ok = await Perform(kind, a, context);
-            if (ok)
+            bool ok = await Perform(kind, a, context, ct, onDispatch);
+            if (ct.IsCancellationRequested)
+            {
+                Cancelled++;
+            }
+            else if (ok)
             {
                 Applied++;
             }
@@ -80,20 +119,72 @@ public static class Assist
                 Log.Warn($"assist: could not perform {kind} {a.Verb} '{label}'");
             }
         }
+        catch (OperationCanceledException)
+        {
+            Cancelled++;
+        }
         catch (Exception e)
         {
-            Failed++;
-            Log.Error($"assist: {kind} {a.Verb} '{label}' threw {e}");
+            if (ct.IsCancellationRequested)
+            {
+                Cancelled++;
+            }
+            else
+            {
+                Failed++;
+                Log.Error($"assist: {kind} {a.Verb} '{label}' threw {e}");
+            }
         }
         finally
         {
-            Running = false;
+            IsDispatchingInput = false;
+            if (gen == _generation)
+            {
+                Running = false;
+                if (_pendingCts != null && _pendingCts.Token == ct)
+                {
+                    try { _pendingCts.Dispose(); } catch { }
+                    _pendingCts = null;
+                }
+            }
             DismissStuckHoverTips(releaseFocus: true);
             // Also clear one frame later in case ForceClick/transition spawned a focused tooltip on the next frame.
             if (NGame.Instance != null && GodotObject.IsInstanceValid(NGame.Instance))
             {
                 Callable.From(() => DismissStuckHoverTips(releaseFocus: true)).CallDeferred();
             }
+        }
+    }
+
+    private static void Dispatch(CancellationToken ct, Action? onDispatch, Action invoke)
+    {
+        ct.ThrowIfCancellationRequested();
+        _dispatchedCurrent = true;
+        IsDispatchingInput = true;
+        try
+        {
+            onDispatch?.Invoke();
+            invoke();
+        }
+        finally
+        {
+            IsDispatchingInput = false;
+        }
+    }
+
+    private static T Dispatch<T>(CancellationToken ct, Action? onDispatch, Func<T> invoke)
+    {
+        ct.ThrowIfCancellationRequested();
+        _dispatchedCurrent = true;
+        IsDispatchingInput = true;
+        try
+        {
+            onDispatch?.Invoke();
+            return invoke();
+        }
+        finally
+        {
+            IsDispatchingInput = false;
         }
     }
 
@@ -151,13 +242,15 @@ public static class Assist
         return cleared;
     }
 
-    public static async Task Frames(int n)
+    public static async Task Frames(int n, CancellationToken ct = default)
     {
         SceneTree t = (SceneTree)Engine.GetMainLoop();
         for (int i = 0; i < n; i++)
         {
+            ct.ThrowIfCancellationRequested();
             await t.ToSignal(t, SceneTree.SignalName.ProcessFrame);
         }
+        ct.ThrowIfCancellationRequested();
     }
 
     public static List<T> FindAll<T>(Node start) where T : Node
@@ -480,13 +573,14 @@ public static class Assist
         }
     }
 
-    private static async Task<bool> Perform(DecisionKind kind, LegalAction a, object? context)
+    private static async Task<bool> Perform(DecisionKind kind, LegalAction a, object? context, CancellationToken ct, Action? onDispatch)
     {
+        ct.ThrowIfCancellationRequested();
         RunManager rm = RunManager.Instance;
         switch (a.Verb)
         {
             case Verb.PlayCard:
-                return a.Source.Card.TryManualPlay(a.Target.IsNone ? null : a.Target.Creature);
+                return Dispatch(ct, onDispatch, () => a.Source.Card.TryManualPlay(a.Target.IsNone ? null : a.Target.Creature));
             case Verb.UsePotion:
             {
                 Player owner = a.Source.PotionOwner;
@@ -508,18 +602,24 @@ public static class Assist
                         if (back != null)
                         {
                             back.ForceClick();
-                            await Frames(10);
+                            await Frames(10, ct);
                         }
                     }
                 }
+                ct.ThrowIfCancellationRequested();
+                potion = a.Source.Index >= 0 && a.Source.Index < owner.PotionSlots.Count ? owner.PotionSlots[a.Source.Index] : null;
+                if (potion == null)
+                {
+                    return false;
+                }
                 Creature? target = a.Target.IsNone ? a.Payload as Creature : a.Target.Creature;
-                potion.EnqueueManualUse(target);
+                Dispatch(ct, onDispatch, () => potion.EnqueueManualUse(target));
                 return true;
             }
             case Verb.DiscardPotion:
             {
                 Player owner = a.Source.PotionOwner;
-                rm.ActionQueueSynchronizer.RequestEnqueue(new DiscardPotionGameAction(owner, (uint)a.Source.Index, CombatManager.Instance.IsInProgress));
+                Dispatch(ct, onDispatch, () => rm.ActionQueueSynchronizer.RequestEnqueue(new DiscardPotionGameAction(owner, (uint)a.Source.Index, CombatManager.Instance.IsInProgress)));
                 return true;
             }
             case Verb.EndTurn:
@@ -529,7 +629,7 @@ public static class Assist
                 {
                     return false;
                 }
-                b.CallReleaseLogic();
+                Dispatch(ct, onDispatch, () => b.CallReleaseLogic());
                 return true;
             }
             case Verb.Travel:
@@ -541,37 +641,37 @@ public static class Assist
                 {
                     return false;
                 }
-                node.ForceClick();
+                Dispatch(ct, onDispatch, () => node.ForceClick());
                 return true;
             }
         }
         switch (kind)
         {
             case DecisionKind.Reward:
-                return Reward(a);
+                return Reward(a, ct, onDispatch);
             case DecisionKind.CardReward:
-                return await CardReward(a);
+                return await CardReward(a, ct, onDispatch);
             case DecisionKind.CardSelect:
-                return await CardSelect(a, (CardSelectContext)context!);
+                return await CardSelect(a, (CardSelectContext)context!, ct, onDispatch);
             case DecisionKind.Event:
-                return Event(a);
+                return Event(a, ct, onDispatch);
             case DecisionKind.Rest:
-                return Rest(a);
+                return Rest(a, ct, onDispatch);
             case DecisionKind.Shop:
-                return await Shop(a);
+                return await Shop(a, ct, onDispatch);
             case DecisionKind.Treasure:
-                return await Treasure(a);
+                return await Treasure(a, ct, onDispatch);
             case DecisionKind.Confirm:
-                return Confirm(a);
+                return Confirm(a, ct, onDispatch);
             case DecisionKind.Bundle:
-                return await Bundle(a);
+                return await Bundle(a, ct, onDispatch);
             case DecisionKind.Crystal:
-                return await Crystal(a);
+                return await Crystal(a, ct, onDispatch);
         }
         return false;
     }
 
-    private static bool Confirm(LegalAction a)
+    private static bool Confirm(LegalAction a, CancellationToken ct, Action? onDispatch)
     {
         if (NModalContainer.Instance?.OpenModal is not NAbandonRunConfirmPopup popup || !GodotObject.IsInstanceValid(popup))
         {
@@ -587,11 +687,11 @@ public static class Assist
         {
             return false;
         }
-        btn!.ForceClick();
+        Dispatch(ct, onDispatch, () => btn!.ForceClick());
         return true;
     }
 
-    private static bool Reward(LegalAction a)
+    private static bool Reward(LegalAction a, CancellationToken ct, Action? onDispatch)
     {
         if (NOverlayStack.Instance?.Peek() is not NRewardsScreen screen)
         {
@@ -603,7 +703,7 @@ public static class Assist
             {
                 return false;
             }
-            screen._proceedButton.ForceClick();
+            Dispatch(ct, onDispatch, () => screen._proceedButton.ForceClick());
             return true;
         }
         Reward r = a.Source.Reward;
@@ -612,11 +712,11 @@ public static class Assist
         {
             return false;
         }
-        b.ForceClick();
+        Dispatch(ct, onDispatch, () => b.ForceClick());
         return true;
     }
 
-    private static async Task<bool> CardReward(LegalAction a)
+    private static async Task<bool> CardReward(LegalAction a, CancellationToken ct, Action? onDispatch)
     {
         if (NOverlayStack.Instance?.Peek() is not NCardRewardSelectionScreen screen || !GodotObject.IsInstanceValid(screen))
         {
@@ -629,7 +729,7 @@ public static class Assist
             {
                 return false;
             }
-            h.EmitSignal(NCardHolder.SignalName.Pressed, h);
+            Dispatch(ct, onDispatch, () => h.EmitSignal(NCardHolder.SignalName.Pressed, h));
             // Mobile: the press above only pins the card, the injected confirm button submits it.
             await PressMobileSelectionConfirm(screen);
             return true;
@@ -647,11 +747,11 @@ public static class Assist
         {
             return false;
         }
-        buttons[k].ForceClick();
+        Dispatch(ct, onDispatch, () => buttons[k].ForceClick());
         return true;
     }
 
-    private static async Task<bool> CardSelect(LegalAction a, CardSelectContext sel)
+    private static async Task<bool> CardSelect(LegalAction a, CardSelectContext sel, CancellationToken ct, Action? onDispatch)
     {
         IOverlayScreen? top = NOverlayStack.Instance?.Peek();
         NPlayerHand? hand = NPlayerHand.Instance;
@@ -659,21 +759,22 @@ public static class Assist
         if (handMode && hand?.PeekButton != null && GodotObject.IsInstanceValid(hand.PeekButton) && hand.PeekButton.IsPeeking)
         {
             hand.PeekButton.SetPeeking(false);
-            await Frames(2);
+            await Frames(2, ct);
             hand = NPlayerHand.Instance;
         }
         else if (!handMode && top is NCardGridSelectionScreen peekGrid && peekGrid._peekButton != null && GodotObject.IsInstanceValid(peekGrid._peekButton) && peekGrid._peekButton.IsPeeking)
         {
             peekGrid._peekButton.SetPeeking(false);
-            await Frames(2);
+            await Frames(2, ct);
             top = NOverlayStack.Instance?.Peek();
         }
         else if (!handMode && top is NChooseACardSelectionScreen peekChoose && peekChoose._peekButton != null && GodotObject.IsInstanceValid(peekChoose._peekButton) && peekChoose._peekButton.IsPeeking)
         {
             peekChoose._peekButton.SetPeeking(false);
-            await Frames(2);
+            await Frames(2, ct);
             top = NOverlayStack.Instance?.Peek();
         }
+        ct.ThrowIfCancellationRequested();
         switch (a.Verb)
         {
             case Verb.SelectCard:
@@ -701,7 +802,7 @@ public static class Assist
                     {
                         return false;
                     }
-                    h.EmitSignal(NCardHolder.SignalName.Pressed, h);
+                    Dispatch(ct, onDispatch, () => h.EmitSignal(NCardHolder.SignalName.Pressed, h));
                     return true;
                 }
                 if (top is not Node screen)
@@ -742,7 +843,7 @@ public static class Assist
                             int maxSteps = Math.Max(8, cardGrid.GetTotalRowCount() + 4);
                             for (int step = 0; step < maxSteps; step++)
                             {
-                                await Frames(2);
+                                await Frames(2, ct);
                                 if (!GodotObject.IsInstanceValid(cardGrid))
                                 {
                                     return false;
@@ -756,7 +857,7 @@ public static class Assist
                             }
                             if (holder != null)
                             {
-                                await Frames(6);
+                                await Frames(6, ct);
                                 if (!GodotObject.IsInstanceValid(cardGrid) || !GodotObject.IsInstanceValid(holder))
                                 {
                                     return false;
@@ -764,16 +865,17 @@ public static class Assist
                             }
                         }
                     }
-                    if (holder != null)
+                    ct.ThrowIfCancellationRequested();
+                    if (holder != null && GodotObject.IsInstanceValid(cardGrid) && GodotObject.IsInstanceValid(holder))
                     {
-                        cardGrid.EmitSignal(NCardGrid.SignalName.HolderPressed, holder);
+                        Dispatch(ct, onDispatch, () => cardGrid.EmitSignal(NCardGrid.SignalName.HolderPressed, holder));
                         return true;
                     }
                     targetCard ??= instances.FirstOrDefault();
                     if (targetCard != null && GodotObject.IsInstanceValid(grid))
                     {
                         Log.Info($"assist: CardSelect grid fallback OnCardClicked for '{targetCard.Id.Entry}' (off-window holder)");
-                        grid.OnCardClicked(targetCard);
+                        Dispatch(ct, onDispatch, () => grid.OnCardClicked(targetCard));
                         return true;
                     }
                     return false;
@@ -782,7 +884,7 @@ public static class Assist
                 {
                     return false;
                 }
-                holder.EmitSignal(NCardHolder.SignalName.Pressed, holder);
+                Dispatch(ct, onDispatch, () => holder.EmitSignal(NCardHolder.SignalName.Pressed, holder));
                 // Mobile: same second-tap confirmation as the reward screen (NChooseACardSelectionScreen).
                 await PressMobileSelectionConfirm(screen);
                 return true;
@@ -796,13 +898,14 @@ public static class Assist
                     {
                         return false;
                     }
-                    cb!.ForceClick();
+                    Dispatch(ct, onDispatch, () => cb!.ForceClick());
                     return true;
                 }
                 if (top is not Node screen || !GodotObject.IsInstanceValid(screen))
                 {
                     return false;
                 }
+                bool dispatched = false;
                 for (int i = 0; i < 4; i++)
                 {
                     if (!GodotObject.IsInstanceValid(screen))
@@ -814,8 +917,9 @@ public static class Assist
                     {
                         return i > 0;
                     }
-                    c.ForceClick();
-                    await Frames(4);
+                    Dispatch(ct, dispatched ? null : onDispatch, () => c.ForceClick());
+                    dispatched = true;
+                    await Frames(4, ct);
                     if (NOverlayStack.Instance?.Peek() != top)
                     {
                         return true;
@@ -831,7 +935,7 @@ public static class Assist
                     {
                         return false;
                     }
-                    choose._skipButton.ForceClick();
+                    Dispatch(ct, onDispatch, () => choose._skipButton.ForceClick());
                     return true;
                 }
                 if (handMode)
@@ -841,11 +945,12 @@ public static class Assist
                     {
                         return false;
                     }
-                    cb!.ForceClick();
+                    Dispatch(ct, onDispatch, () => cb!.ForceClick());
                     return true;
                 }
                 if (top is Node s2 && GodotObject.IsInstanceValid(s2))
                 {
+                    bool dispatched = false;
                     for (int i = 0; i < 4; i++)
                     {
                         if (!GodotObject.IsInstanceValid(s2))
@@ -857,8 +962,9 @@ public static class Assist
                         {
                             return i > 0;
                         }
-                        c.ForceClick();
-                        await Frames(4);
+                        Dispatch(ct, dispatched ? null : onDispatch, () => c.ForceClick());
+                        dispatched = true;
+                        await Frames(4, ct);
                         if (NOverlayStack.Instance?.Peek() != top)
                         {
                             return true;
@@ -874,11 +980,13 @@ public static class Assist
                 {
                     return false;
                 }
+                bool dispatched = false;
                 FindDeckCancelButtons(screen, out NBackButton? previewCancel, out NBackButton? closeBtn);
                 if (Clickable(previewCancel))
                 {
-                    previewCancel!.ForceClick();
-                    await Frames(4);
+                    Dispatch(ct, onDispatch, () => previewCancel!.ForceClick());
+                    dispatched = true;
+                    await Frames(4, ct);
                     if (!GodotObject.IsInstanceValid(screen) || NOverlayStack.Instance?.Peek() != top)
                     {
                         return true;
@@ -891,14 +999,14 @@ public static class Assist
                 {
                     return false;
                 }
-                back.ForceClick();
+                Dispatch(ct, dispatched ? null : onDispatch, () => back.ForceClick());
                 return true;
             }
         }
         return false;
     }
 
-    private static bool Event(LegalAction a)
+    private static bool Event(LegalAction a, CancellationToken ct, Action? onDispatch)
     {
         if (a.Verb == Verb.Proceed && NOverlayStack.Instance?.Peek() is NCrystalSphereScreen crystal)
         {
@@ -907,7 +1015,7 @@ public static class Assist
             {
                 return false;
             }
-            crystal._proceedButton.ForceClick();
+            Dispatch(ct, onDispatch, () => crystal._proceedButton.ForceClick());
             return true;
         }
         NEventRoom? ev = NRun.Instance?.EventRoom;
@@ -917,6 +1025,7 @@ public static class Assist
         }
         if (ev.Layout is NAncientEventLayout anc && anc._dialogueHitbox is NClickableControl hit && hit.Visible && hit.IsEnabled)
         {
+            ct.ThrowIfCancellationRequested();
             hit.EmitSignal(NClickableControl.SignalName.Released, hit);
             return true;
         }
@@ -928,11 +1037,11 @@ public static class Assist
         {
             return false;
         }
-        pick.ForceClick();
+        Dispatch(ct, onDispatch, () => pick.ForceClick());
         return true;
     }
 
-    private static bool Rest(LegalAction a)
+    private static bool Rest(LegalAction a, CancellationToken ct, Action? onDispatch)
     {
         NRestSiteRoom? rest = NRun.Instance?.RestSiteRoom;
         if (rest == null || !GodotObject.IsInstanceValid(rest))
@@ -945,7 +1054,7 @@ public static class Assist
             {
                 return false;
             }
-            rest.ProceedButton.ForceClick();
+            Dispatch(ct, onDispatch, () => rest.ProceedButton.ForceClick());
             return true;
         }
         NRestSiteButton? b = FindAll<NRestSiteButton>(rest).FirstOrDefault(x => Clickable(x) && ReferenceEquals(x.Option, a.Source.RestOption));
@@ -953,11 +1062,11 @@ public static class Assist
         {
             return false;
         }
-        b.ForceClick();
+        Dispatch(ct, onDispatch, () => b.ForceClick());
         return true;
     }
 
-    private static async Task<bool> Shop(LegalAction a)
+    private static async Task<bool> Shop(LegalAction a, CancellationToken ct, Action? onDispatch)
     {
         NMerchantRoom? room = NRun.Instance?.MerchantRoom;
         NEventRoom? ev = NRun.Instance?.EventRoom;
@@ -974,13 +1083,14 @@ public static class Assist
             {
                 NBackButton? back = inv == null ? null : FindAll<NBackButton>(inv).FirstOrDefault(Clickable);
                 back?.ForceClick();
-                await Frames(10);
+                await Frames(10, ct);
             }
+            proceed = room != null ? room.ProceedButton : fake?._proceedButton;
             if (!Clickable(proceed))
             {
                 return false;
             }
-            proceed.ForceClick();
+            Dispatch(ct, onDispatch, () => proceed!.ForceClick());
             return true;
         }
         if (inv != null && !inv.IsOpen)
@@ -989,20 +1099,25 @@ public static class Assist
             if (btn != null && Clickable(btn))
             {
                 btn.ForceClick();
-                await Frames(15);
+                await Frames(15, ct);
             }
         }
         // Issue #13: wait for any in-flight NMerchantCard.DoRelicFlash() (0.4s timer from Egg/FresnelLens)
         // before PurchaseLocalEntry clears _cardEntry.CreationResult to null.
-        await AsyncActivityTracker.WaitPendingShopRelicFlashesAsync(700);
+        await AsyncActivityTracker.WaitPendingShopRelicFlashesAsync(700, ct);
+        ct.ThrowIfCancellationRequested();
         MerchantEntry entry = a.Source.ShopEntry;
+        if (!entry.IsStocked || !entry.EnoughGold)
+        {
+            return false;
+        }
         // NMerchantSlot.OnSelected: the purchase entry point of the open inventory
         // NMerchantSlot.OnSelected starts the purchase and returns; a card removal then waits for its selection screen.
-        _ = TaskHelper.RunSafely(RunManager.Instance.MerchantSynchronizer.PurchaseLocalEntry(entry));
+        Dispatch(ct, onDispatch, () => { _ = TaskHelper.RunSafely(RunManager.Instance.MerchantSynchronizer.PurchaseLocalEntry(entry)); });
         return true;
     }
 
-    private static async Task<bool> Treasure(LegalAction a)
+    private static async Task<bool> Treasure(LegalAction a, CancellationToken ct, Action? onDispatch)
     {
         NTreasureRoom? t = NRun.Instance?.TreasureRoom;
         if (t == null || !GodotObject.IsInstanceValid(t))
@@ -1016,20 +1131,20 @@ public static class Assist
                 {
                     return false;
                 }
-                t._chestButton.ForceClick();
+                Dispatch(ct, onDispatch, () => t._chestButton.ForceClick());
                 return true;
             case Verb.Skip:
             {
                 ulong deadline = Time.GetTicksMsec() + 2700;
                 while (GodotObject.IsInstanceValid(t) && !Clickable(t.ProceedButton) && Time.GetTicksMsec() < deadline)
                 {
-                    await Frames(2);
+                    await Frames(2, ct);
                 }
                 if (!GodotObject.IsInstanceValid(t) || !Clickable(t.ProceedButton))
                 {
                     return false;
                 }
-                t.ProceedButton.ForceClick();
+                Dispatch(ct, onDispatch, () => t.ProceedButton.ForceClick());
                 return true;
             }
             case Verb.Proceed:
@@ -1037,7 +1152,7 @@ public static class Assist
                 {
                     return false;
                 }
-                t.ProceedButton.ForceClick();
+                Dispatch(ct, onDispatch, () => t.ProceedButton.ForceClick());
                 return true;
             case Verb.ChooseOption:
             {
@@ -1051,14 +1166,14 @@ public static class Assist
                 {
                     return false;
                 }
-                holder.ForceClick();
+                Dispatch(ct, onDispatch, () => holder.ForceClick());
                 return true;
             }
         }
         return false;
     }
 
-    private static async Task<bool> Bundle(LegalAction a)
+    private static async Task<bool> Bundle(LegalAction a, CancellationToken ct, Action? onDispatch)
     {
         if (NOverlayStack.Instance?.Peek() is not NChooseABundleSelectionScreen screen || !GodotObject.IsInstanceValid(screen))
         {
@@ -1067,7 +1182,7 @@ public static class Assist
         if (screen._peekButton != null && GodotObject.IsInstanceValid(screen._peekButton) && screen._peekButton.IsPeeking)
         {
             screen._peekButton.SetPeeking(false);
-            await Frames(2);
+            await Frames(2, ct);
             if (!GodotObject.IsInstanceValid(screen) || NOverlayStack.Instance?.Peek() != screen)
             {
                 return false;
@@ -1081,7 +1196,7 @@ public static class Assist
                 {
                     return false;
                 }
-                screen._previewConfirmButton.ForceClick();
+                Dispatch(ct, onDispatch, () => screen._previewConfirmButton.ForceClick());
                 return true;
             }
             if (!Clickable(screen._previewCancelButton))
@@ -1089,7 +1204,7 @@ public static class Assist
                 return false;
             }
             screen._previewCancelButton.ForceClick();
-            await Frames(4);
+            await Frames(4, ct);
             if (!GodotObject.IsInstanceValid(screen) || NOverlayStack.Instance?.Peek() != screen)
             {
                 return false;
@@ -1101,7 +1216,7 @@ public static class Assist
             {
                 return false;
             }
-            screen._skipButton.ForceClick();
+            Dispatch(ct, onDispatch, () => screen._skipButton.ForceClick());
             return true;
         }
         List<NCardBundle> bundles = FindAll<NCardBundle>(screen);
@@ -1111,16 +1226,16 @@ public static class Assist
             return false;
         }
         b.Hitbox.ForceClick();
-        await Frames(6);
+        await Frames(6, ct);
         if (!GodotObject.IsInstanceValid(screen) || !Clickable(screen._previewConfirmButton))
         {
             return false;
         }
-        screen._previewConfirmButton.ForceClick();
+        Dispatch(ct, onDispatch, () => screen._previewConfirmButton.ForceClick());
         return true;
     }
 
-    private static async Task<bool> Crystal(LegalAction a)
+    private static async Task<bool> Crystal(LegalAction a, CancellationToken ct, Action? onDispatch)
     {
         if (NOverlayStack.Instance?.Peek() is not NCrystalSphereScreen screen)
         {
@@ -1131,7 +1246,11 @@ public static class Assist
         if (m.CrystalSphereTool != tool)
         {
             (tool == CrystalSphereMinigame.CrystalSphereToolType.Big ? screen._bigDivinationButton : screen._smallDivinationButton).ForceClick();
-            await Frames(3);
+            await Frames(3, ct);
+        }
+        if (!GodotObject.IsInstanceValid(screen))
+        {
+            return false;
         }
         CrystalSphereCell cell = (CrystalSphereCell)a.Source.Object!;
         NCrystalSphereCell? node = FindAll<NCrystalSphereCell>(screen).FirstOrDefault(c => ReferenceEquals(c.Entity, cell));
@@ -1139,9 +1258,12 @@ public static class Assist
         {
             return false;
         }
-        node.EmitSignal(Control.SignalName.MouseEntered);
-        node.ForceClick();
-        node.EmitSignal(Control.SignalName.MouseExited);
+        Dispatch(ct, onDispatch, () =>
+        {
+            node.EmitSignal(Control.SignalName.MouseEntered);
+            node.ForceClick();
+            node.EmitSignal(Control.SignalName.MouseExited);
+        });
         return true;
     }
 }

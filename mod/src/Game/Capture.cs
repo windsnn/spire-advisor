@@ -737,7 +737,7 @@ public static class AsyncActivityTracker
         return _shopRelicFlashes.Count > 0;
     }
 
-    public static async Task WaitPendingShopRelicFlashesAsync(int maxWaitMs = 700)
+    public static async Task WaitPendingShopRelicFlashesAsync(int maxWaitMs = 700, System.Threading.CancellationToken ct = default)
     {
         if (!HasPendingShopRelicFlash())
         {
@@ -750,11 +750,11 @@ public static class AsyncActivityTracker
         }
         try
         {
-            await Task.WhenAny(Task.WhenAll(snapshot), Task.Delay(Math.Clamp(maxWaitMs, 100, 2000)));
+            await Task.WhenAny(Task.WhenAll(snapshot), Task.Delay(Math.Clamp(maxWaitMs, 100, 2000), ct));
         }
         catch
         {
-            // Ignore errors from individual flash tasks; we only wait for timer settlement.
+            // Ignore errors/cancellation from individual flash tasks; caller checks ct.
         }
         HasPendingShopRelicFlash();
     }

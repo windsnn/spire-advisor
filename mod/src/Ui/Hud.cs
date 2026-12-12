@@ -116,6 +116,7 @@ public sealed class Hud : IDisposable
     private bool _dragging;
     private Vector2 _dragOffset;
     private int _visibleRowCount;
+    private bool _refitQueued;
     private double? _lastPwin;
     private bool _hasHpMetric;
     private string _detailKey = "F7";
@@ -631,16 +632,62 @@ public sealed class Hud : IDisposable
         _panel.CustomMinimumSize = new Vector2(targetW, 0);
     }
 
+    /// <summary>
+    /// Re-fit the panel to its content. Runs the fit right away (so growing content never lags a frame) and then once
+    /// more deferred: Godot caches a control's combined minimum size and only refreshes it in a deferred pass at the end
+    /// of the frame, so a fit taken right after rows were shown or hidden still measures the previous frame's height.
+    /// Without that second pass a panel that once held a long row list keeps its height and leaves a dead blank area
+    /// under the rows until some unrelated event happens to call ResetSize again.
+    /// </summary>
     private void ResetSize()
     {
+        ApplySize();
+        if (_refitQueued)
+        {
+            return;
+        }
+        _refitQueued = true;
+        Callable.From(() =>
+        {
+            _refitQueued = false;
+            if (GodotObject.IsInstanceValid(_panel))
+            {
+                ApplySize();
+            }
+        }).CallDeferred();
+    }
+
+    private void ApplySize()
+    {
+        if (!GodotObject.IsInstanceValid(_panel))
+        {
+            return;
+        }
         Vector2 vp = GetViewportSize(_panel);
         ApplyPanelMinWidth(vp);
         if (!Collapsed)
         {
             if (_visibleRowCount > 0)
             {
-                float measuredH = _rows.GetCombinedMinimumSize().Y;
-                float wantH = (measuredH > 0 ? measuredH : _visibleRowCount * 28f * _scale) + 4f * _scale;
+                // Sum the rows that are actually shown instead of asking _rows for its minimum size: the row list is the
+                // one thing that changes size here, and per-row heights stay valid even while the box's own cached
+                // minimum size is still a frame behind.
+                float measuredH = 0f;
+                int shown = 0;
+                for (int i = 0; i < _rowNodes.Count; i++)
+                {
+                    if (!_rowNodes[i].Root.Visible)
+                    {
+                        continue;
+                    }
+                    measuredH += _rowNodes[i].Root.GetCombinedMinimumSize().Y;
+                    shown++;
+                }
+                if (shown <= 0 || measuredH <= 0)
+                {
+                    measuredH = _visibleRowCount * 28f * _scale;
+                }
+                float wantH = measuredH + 4f * _scale;
                 float maxScrollH = Math.Max(140f, vp.Y * 0.48f);
                 _rowsScroll.CustomMinimumSize = new Vector2(0, Math.Min(wantH, maxScrollH));
                 _rowsScroll.Visible = true;
@@ -947,7 +994,7 @@ public sealed class Hud : IDisposable
                 {
                     double cRate = Math.Clamp(combatFitRate!.Value, 0.0, 1.0);
                     _fit.Visible = true;
-                    _fit.Text = (zh ? "战术 " : "Combat ") + (cRate * 100.0).ToString("0.0") + "%";
+                    _fit.Text = (zh ? "战斗 " : "Combat ") + (cRate * 100.0).ToString("0.0") + "%";
                     _fit.AddThemeColorOverride("font_color", FitColor(cRate));
                     _fit.TooltipText = fitTooltip ?? "";
                 }

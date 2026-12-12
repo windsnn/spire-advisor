@@ -162,6 +162,7 @@ public static class Entry
             Log.Info($"fonts: game language {lang}, hud body {Ui.Hud.BodyFont?.ResourcePath ?? "-"}, bold {Ui.Hud.BoldFont?.ResourcePath ?? "-"}");
             Loop = new AdvisorLoop(Config, configPath, frames, tree.Root, Server);
             Loop.Assist = Assist.Apply;
+            Loop.AssistWithDispatch = Assist.Apply;
             tree.Root.TreeExiting += Shutdown;
             tree.Connect(SceneTree.SignalName.ProcessFrame, Callable.From(Loop.OnFrame));
             Log.Info("advisor started");

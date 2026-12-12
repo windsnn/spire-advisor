@@ -228,6 +228,19 @@ public static class InputLog
         }
     }
 
+    /// <summary>Drops transient "Abandon Run -> No" dismissal events after returning from the held confirm popup.</summary>
+    public static void PruneConfirmCancelEvents()
+    {
+        for (int i = Events.Count - 1; i >= 0; i--)
+        {
+            InputEvent e = Events[i];
+            if (e.Verb == Verb.ChooseOption && e.Source is Type t && t == typeof(ConfirmContext) && e.Index == 0)
+            {
+                Events.RemoveAt(i);
+            }
+        }
+    }
+
     /// <summary>
     /// The index in <paramref name="actions"/> (the asked decision's canonical list) of the single input recorded since,
     /// or -1 when there was none, several, or one that matches no action. Several inputs of one kind that the host
@@ -236,15 +249,34 @@ public static class InputLog
     public static int Match(List<LegalAction> actions, List<InputEvent> events)
     {
         int found = -1;
+        bool hasProceedAction = actions.Exists(a => a.Verb == Verb.Proceed);
+        bool hasSkipAction = actions.Exists(a => a.Verb == Verb.Skip);
+        bool hasProceedEvent = events.Exists(ev => ev.Verb == Verb.Proceed);
         foreach (InputEvent e in events)
         {
             int k = MatchOne(actions, e);
             if (k < 0)
             {
                 // Ignore a trailing secondary Proceed fired internally by an already-matched Skip or IsProceed EventOption.
-                if (e.Verb == Verb.Proceed && found >= 0 && !actions.Exists(a => a.Verb == Verb.Proceed))
+                if (e.Verb == Verb.Proceed && found >= 0 && !hasProceedAction)
                 {
                     continue;
+                }
+                // NTreasureRoom.OnProceedButtonPressed always invokes PickRelicLocally(null) before RunManager.Proceed();
+                // when relics are already finished, ignore that leading Skip(RelicModel) before Proceed.
+                if (e.Verb == Verb.Skip && ReferenceEquals(e.Source, typeof(RelicModel)) && !hasSkipAction && hasProceedAction && hasProceedEvent)
+                {
+                    continue;
+                }
+                // Fallback when a Proceed button skipped a relic without firing PickRelicLocally.
+                if (e.Verb == Verb.Proceed && events.Count == 1 && !hasProceedAction && hasSkipAction)
+                {
+                    int skipIdx = actions.FindIndex(a => a.Verb == Verb.Skip);
+                    if (skipIdx >= 0)
+                    {
+                        found = skipIdx;
+                        continue;
+                    }
                 }
                 return -1;
             }

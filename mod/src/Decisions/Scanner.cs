@@ -299,7 +299,8 @@ public sealed class Scanner
         {
             r.State = ScanState.Auto;
             r.AutoIndex = 0;
-            r.UiOnly |= d.Kind == DecisionKind.CardSelect && _selection != null && _selection.UiConfirmOnly;
+            r.UiOnly |= (d.Kind == DecisionKind.CardSelect && _selection != null && _selection.UiConfirmOnly)
+                || d.Kind == DecisionKind.Confirm;
             r.Selection = d.Kind == DecisionKind.CardSelect ? _selection : null;
             return r;
         }
@@ -380,7 +381,16 @@ public sealed class Scanner
                 r.Note = "busy";
                 return false;
             }
-            r.MapPeek = top is NRewardsScreen mapRw && !rm.RewardsSetSynchronizer.IsRewardsSetCompleted(mapRw._rewardsSet);
+            bool underRewardPeek = top is NRewardsScreen mapRw && !rm.RewardsSetSynchronizer.IsRewardsSetCompleted(mapRw._rewardsSet);
+            bool underCombatPeek = CombatManager.Instance.IsInProgress;
+            bool underUnfinishedEvent = top == null && run.CurrentRoom is EventRoom
+                && (rm.EventSynchronizer.GetEventForPlayer(me) is FakeMerchant fmPeek
+                    ? !fmPeek.StartedFight
+                    : rm.EventSynchronizer.GetEventForPlayer(me)?.IsFinished != true);
+            NTreasureRoom? trPeek = NRun.Instance?.TreasureRoom;
+            bool underUnfinishedTreasure = top == null && run.CurrentRoom is TreasureRoom
+                && trPeek != null && trPeek._proceedButtonState != NTreasureRoom.ProceedButtonState.Proceed;
+            r.MapPeek = underRewardPeek || underCombatPeek || underUnfinishedEvent || underUnfinishedTreasure;
             return RoomDecisions.Map(run, _map, _d);
         }
 
@@ -459,6 +469,13 @@ public sealed class Scanner
                 }
                 RoomDecisions.FakeMerchantShop(fm, _shop, _d);
                 return true;
+            }
+            if (ev.CustomEventNode == null && ev.Layout is MegaCrit.Sts2.Core.Nodes.Events.NAncientEventLayout anc
+                && anc._dialogueHitbox is MegaCrit.Sts2.Core.Nodes.GodotExtensions.NClickableControl hit
+                && GodotObject.IsInstanceValid(hit) && hit.Visible && hit.IsEnabled)
+            {
+                r.Note = "event dialogue";
+                return false;
             }
             if (ev.CustomEventNode == null && ev.Layout != null && !ev.Layout.OptionButtons.Any())
             {

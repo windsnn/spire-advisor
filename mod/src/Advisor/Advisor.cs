@@ -5,6 +5,7 @@ using System.IO;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Godot;
+using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Decisions;
@@ -90,6 +91,8 @@ public sealed class AdvisorLoop : IDisposable
     private DecisionKind _askedKind;
     private CardSelectBuilder? _askedSelection;
     private int[] _askedPicked = Array.Empty<int>();
+    private CardModel[] _askedPickedCards = Array.Empty<CardModel>();
+    private SelectionPrompt? _activeSelectPrompt;
     private bool _askedOpen;
     private ulong _askedHash;
     private int _askedStep = -1;
@@ -98,6 +101,8 @@ public sealed class AdvisorLoop : IDisposable
     private int _prevAction = -1;
     private int _prevStepId = -1;
     private bool _shownMapPeek;
+    private bool _inMapPeek;
+    private bool _heldConfirmPopup;
     private bool _askedInCombat;
     private JsonObject? _askedReply;
 
@@ -107,65 +112,8 @@ public sealed class AdvisorLoop : IDisposable
     private string _fitTipCache = "";
     private string _fitTipKey = "";
 
-    /// <summary>Agreement between the player's own choices and the model's policy, accumulated for this run.</summary>
+    /// <summary>Unified agreement between the player's own choices and the model's policy, accumulated for this run.</summary>
     private readonly FitTracker _fit = new FitTracker();
-
-    /// <summary>Frozen option table of the card-select prompt currently open (one entry per prompt, not per pick).</summary>
-    private FitAccum? _fitAccum;
-
-    /// <summary>The advisor itself picked a card of the open prompt (F9 assist / F10 auto-play): the whole prompt is then
-    /// left unjudged instead of being measured against the model's own output.</summary>
-    private bool _fitSelectAi;
-
-    /// <summary>Accumulator for a list screen where every row is taken with one click (reward / shop shelf), one per screen.</summary>
-    private FitSet? _fitSet;
-
-    /// <summary>A takeable list screen: the option table frozen when it was first acted on, plus the basket taken since.</summary>
-    private sealed class FitSet
-    {
-        public string Key = "";
-        public string Kind = "";
-        public string KindLabel = "";
-        public int Floor;
-        public double EntropyNorm;
-
-        public double ProceedProb;
-        public string ProceedLabel = "";
-
-        public readonly List<(string Label, double Prob)> Offered = new List<(string Label, double Prob)>(8);
-        public readonly List<int> TakenIndices = new List<int>(8);
-        public readonly List<string> Taken = new List<string>(8);
-    }
-
-    /// <summary>The run this statistic belongs to (its Rng seed): a different seed is a different run, a save that is
-    /// reloaded into a fresh RunState is the same run.</summary>
-    private ulong _fitSeed;
-
-    /// <summary>Highest floor seen, so moving backwards can drop the abandoned future.</summary>
-    private int _lastFitFloor;
-
-    /// <summary>The option table of one card-select prompt, frozen at its first pick and scored once when the prompt
-    /// completes, so the pick order never matters and the shrinking candidate list cannot make the last pick look like
-    /// a free 100%.</summary>
-    private sealed class FitAccum
-    {
-        public string Key = "";
-        public int Floor;
-        public string Kind = "";
-        public bool IsCombat;
-        public double EntropyNorm;
-        public double StopProb;
-        public string StopLabel = "";
-
-        /// <summary>Frozen probability of every candidate at the FIRST pick, keyed by option ordinal.</summary>
-        public readonly Dictionary<int, double> Offered = new Dictionary<int, double>();
-
-        /// <summary>Label per ordinal, for the tooltip.</summary>
-        public readonly Dictionary<int, string> Labels = new Dictionary<int, string>();
-
-        /// <summary>Copies available per ordinal (a merged pile option can be picked more than once).</summary>
-        public readonly Dictionary<int, int> Copies = new Dictionary<int, int>();
-    }
 
     /// <summary>The current ASK decision with its reply, for assist / auto-play (null otherwise).</summary>
     public Decision? AskDecision { get; private set; }
@@ -389,6 +337,9 @@ public sealed class AdvisorLoop : IDisposable
     /// <summary>Applies one recommended action through the game's UI entry points.</summary>
     public Action<Decision, int>? Assist;
 
+    /// <summary>Applies one recommended action and invokes the supplied callback at the exact moment UI input is dispatched.</summary>
+    public Action<Decision, int, Action?>? AssistWithDispatch;
+
     private bool _firstFrame = true;
 
     public void OnFrame()
@@ -479,6 +430,31 @@ public sealed class AdvisorLoop : IDisposable
         }
     }
 
+    private void InvalidateAskedState(bool clearCardSelect, bool keepMapPeek = false)
+    {
+        Game.Assist.CancelPending();
+        _askedOpen = false;
+        _askedHash = 0;
+        _askedStep = -1;
+        _askedReply = null;
+        _askedByAi = false;
+        _askedPickedCards = Array.Empty<CardModel>();
+        _prevAction = -1;
+        _prevStepId = -1;
+        _shownMapPeek = false;
+        if (!keepMapPeek)
+        {
+            _inMapPeek = false;
+        }
+        _heldConfirmPopup = false;
+        InputLog.Events.Clear();
+        if (clearCardSelect)
+        {
+            _fit.ClearPendingCardSelect();
+            _activeSelectPrompt = null;
+        }
+    }
+
     private bool ApplyResetFlags(int flags)
     {
         if (!_frames.SetResetFlags(flags))
@@ -487,12 +463,7 @@ public sealed class AdvisorLoop : IDisposable
         }
         _lastHash = 0;
         _reply = null;
-        _askedOpen = false;
-        _askedHash = 0;
-        _askedStep = -1;
-        _prevAction = -1;
-        _prevStepId = -1;
-        _shownMapPeek = false;
+        InvalidateAskedState(clearCardSelect: false);
         _nextScan = 0;
         Log.Info($"encoder reset_flags -> {flags} (known_draw={_frames.Encoder.Options.KnownDrawPositions}, structured_refs={_frames.Encoder.Options.StructuredRefs}, public_inputs_v2={_frames.Encoder.Options.PublicInputsV2}, calc3_bits=0x{((flags >> 14) & 0x3FF):X3}, calc4={_frames.Encoder.Options.Calc4Truth}, calc5={_frames.Encoder.Options.Calc5Truth}, calc6={_frames.Encoder.Options.Calc6Truth}, calc6r5={_frames.Encoder.Options.UseCalc6r5}, calc6r6={_frames.Encoder.Options.Calc6r6Truth})");
         return true;
@@ -539,12 +510,7 @@ public sealed class AdvisorLoop : IDisposable
         _lastHash = 0;
         _reply = null;
         _serverError = "";
-        _askedOpen = false;
-        _askedHash = 0;
-        _askedStep = -1;
-        _prevAction = -1;
-        _prevStepId = -1;
-        _shownMapPeek = false;
+        InvalidateAskedState(clearCardSelect: true);
         _nextScan = 0;
 
         // Re-apply persisted manual model selection automatically on fresh server connection.
@@ -851,12 +817,7 @@ public sealed class AdvisorLoop : IDisposable
                 _runPwin = null;
                 _topBarWinRate.SetWinRate(null);
                 _topBarWinRate.SetCombatHpLoss(null, null, null);
-                _askedOpen = false;
-                _askedHash = 0;
-                _askedStep = -1;
-                _prevAction = -1;
-                _prevStepId = -1;
-                _shownMapPeek = false;
+                InvalidateAskedState(clearCardSelect: true);
                 _nextScan = 0;
                 Log.Info($"model switched -> file={_liveModelFile} char={_liveModelCharacter} mode={_liveSelectionMode} rf={_frames.CurrentResetFlags}");
             }
@@ -1055,16 +1016,13 @@ public sealed class AdvisorLoop : IDisposable
         _settingsDown = st;
     }
 
-    /// <summary>Applies the recommended action of the current decision (only when assist_click_enabled is true).</summary>
-    public bool AssistTop()
+    /// <summary>
+    /// Executes one AI-recommended action and binds AI attribution strictly to the exact moment the UI input is
+    /// dispatched, preventing sticky _askedByAi flags or cross-state misattribution across async frame delays.
+    /// </summary>
+    public bool DispatchAiAction(Decision d, int row, ulong expectedHash)
     {
-        JsonObject? reply = AskReply;
-        Decision? d = AskDecision;
-        if (reply == null || d == null || Assist == null)
-        {
-            return false;
-        }
-        if (reply["actions"] is not JsonArray acts || acts.Count == 0 || acts[0]?["row"] is not JsonValue rv || !rv.TryGetValue(out int row))
+        if ((AssistWithDispatch == null && Assist == null) || Game.Assist.Running)
         {
             return false;
         }
@@ -1072,13 +1030,54 @@ public sealed class AdvisorLoop : IDisposable
         {
             return false;
         }
-        NoteAiAction();
-        Assist(d, row);
+        ulong targetHash = expectedHash;
+        int targetStep = _askedOpen && _askedHash == expectedHash ? _askedStep : -1;
+        SelectionPrompt? targetPrompt = d.Context is CardSelectContext ? _shownSelection?.Prompt : null;
+
+        void OnDispatch()
+        {
+            if ((_askedOpen && _askedHash == targetHash && _askedStep == targetStep)
+                || (targetPrompt != null && ReferenceEquals(_activeSelectPrompt, targetPrompt)))
+            {
+                _askedByAi = true;
+                if (targetPrompt != null)
+                {
+                    _fit.MarkCardSelectAiTainted(targetPrompt);
+                }
+            }
+        }
+
+        if (AssistWithDispatch != null)
+        {
+            AssistWithDispatch(d, row, OnDispatch);
+        }
+        else
+        {
+            OnDispatch();
+            Assist!(d, row);
+        }
         return true;
+    }
+
+    /// <summary>Applies the recommended action of the current decision (only when assist_click_enabled is true).</summary>
+    public bool AssistTop()
+    {
+        JsonObject? reply = AskReply;
+        Decision? d = AskDecision;
+        if (reply == null || d == null)
+        {
+            return false;
+        }
+        if (reply["actions"] is not JsonArray acts || acts.Count == 0 || acts[0]?["row"] is not JsonValue rv || !rv.TryGetValue(out int row))
+        {
+            return false;
+        }
+        return DispatchAiAction(d, row, _lastHash);
     }
 
     private void ResetRunState()
     {
+        Game.Assist.CancelPending();
         AskDecision = null;
         _lastHash = 0;
         _shownSerial = -1;
@@ -1100,10 +1099,15 @@ public sealed class AdvisorLoop : IDisposable
         _askedHash = 0;
         _askedStep = -1;
         _askedSelection = null;
+        _askedPicked = Array.Empty<int>();
+        _askedPickedCards = Array.Empty<CardModel>();
+        _activeSelectPrompt = null;
         _askedReply = null;
         _prevAction = -1;
         _prevStepId = -1;
         _shownMapPeek = false;
+        _inMapPeek = false;
+        _heldConfirmPopup = false;
         _step = 0;
         _autoSteps = 0;
         _skipNextStepIncrement = false;
@@ -1113,10 +1117,32 @@ public sealed class AdvisorLoop : IDisposable
         _lastMismatchRf = 0;
         _askedFloor = 0;
         _askedByAi = false;
-        _fitAccum = null;
-        _fitSet = null;
-        _fitSelectAi = false;
+        _fit.ClearPendingCardSelect();
         InputLog.Events.Clear();
+    }
+
+    private void FinalizeActiveCardSelectIfClosed()
+    {
+        SelectionPrompt? prompt = _activeSelectPrompt;
+        if (prompt == null || prompt.IsOpen)
+        {
+            return;
+        }
+        _activeSelectPrompt = null;
+        List<CardModel>? final = ReadSelectionFinal(prompt);
+        List<object>? finalCards = null;
+        List<string>? finalLabels = null;
+        if (final != null)
+        {
+            finalCards = new List<object>(final.Count);
+            finalLabels = new List<string>(final.Count);
+            for (int i = 0; i < final.Count; i++)
+            {
+                finalCards.Add(final[i]);
+                finalLabels.Add(Labels.Card(final[i]));
+            }
+        }
+        _fit.FinalizeCardSelectIfClosed(prompt, finalCards, finalLabels);
     }
 
     private void Step(double nowMs)
@@ -1125,6 +1151,10 @@ public sealed class AdvisorLoop : IDisposable
         ScanResult r = _scanner.Scan();
         LastScan = r;
         SyncFitRun();
+        if (!_askedOpen && _activeSelectPrompt != null && !_activeSelectPrompt.IsOpen)
+        {
+            FinalizeActiveCardSelectIfClosed();
+        }
         if (r.State is ScanState.NoRun or ScanState.Multiplayer)
         {
             ResetRunState();
@@ -1170,9 +1200,26 @@ public sealed class AdvisorLoop : IDisposable
             ResetRunState();
             _autoPlayWarning = "";
         }
+        if (_heldConfirmPopup && d.Kind != DecisionKind.Confirm)
+        {
+            InputLog.PruneConfirmCancelEvents();
+            _heldConfirmPopup = false;
+        }
+        bool hasTravelEvent = InputLog.Events.Exists(e => e.Verb == Verb.Travel);
         bool isMapPeek = r.State == ScanState.Ask
             && d.Kind == DecisionKind.Map
-            && (r.MapPeek || (_askedOpen && _askedKind != DecisionKind.Map && InputLog.Events.Count == 0));
+            && !hasTravelEvent
+            && (r.MapPeek
+                || _inMapPeek
+                || (_askedOpen && _askedKind != DecisionKind.Map && InputLog.Events.Count == 0));
+        if (d.Kind != DecisionKind.Map || !isMapPeek)
+        {
+            _inMapPeek = false;
+        }
+        else
+        {
+            _inMapPeek = true;
+        }
         long t0 = Stopwatch.GetTimestamp();
         int encodedStep = (_skipNextStepIncrement && r.State == ScanState.Ask && !isMapPeek && _step > 0) ? _step : _step + 1;
         byte[] frame = _frames.Encode(d, episode, encodedStep, _autoSteps);
@@ -1181,7 +1228,12 @@ public sealed class AdvisorLoop : IDisposable
         AskDecision = r.State == ScanState.Ask ? d : null;
         if (hash == _lastHash)
         {
-            if (_askedOpen && _shownState == ScanState.Ask && !_shownMapPeek && InputLog.Events.Count > 0)
+            if (isMapPeek && _askedOpen && InputLog.Events.Count > 0)
+            {
+                InvalidateAskedState(clearCardSelect: false, keepMapPeek: true);
+                _skipNextStepIncrement = false;
+            }
+            else if (_askedOpen && _shownState == ScanState.Ask && !_shownMapPeek && InputLog.Events.Count > 0)
             {
                 InputLog.PruneUnmatched(_asked);
             }
@@ -1193,7 +1245,18 @@ public sealed class AdvisorLoop : IDisposable
             }
             return;
         }
-        bool uiConfirmHold = r.State == ScanState.Auto && r.UiOnly;
+        if (isMapPeek && _askedOpen && InputLog.Events.Count > 0)
+        {
+            // Player used/discarded a potion while peeking at the map; invalidate the stale pre-peek frame
+            // instead of pairing a MapPeek potion action with the previous room/reward decision.
+            InvalidateAskedState(clearCardSelect: false, keepMapPeek: true);
+            _skipNextStepIncrement = false;
+        }
+        bool uiConfirmHold = r.State == ScanState.Auto && (r.UiOnly || d.Kind == DecisionKind.Confirm);
+        if (uiConfirmHold && d.Kind == DecisionKind.Confirm)
+        {
+            _heldConfirmPopup = true;
+        }
         bool returnToAsked = r.State == ScanState.Ask && !isMapPeek && _askedOpen && hash == _askedHash && InputLog.Events.Count == 0;
         bool holdAsked = uiConfirmHold || isMapPeek || returnToAsked;
         if (returnToAsked && _askedStep > 0 && encodedStep != _askedStep)
@@ -1214,6 +1277,10 @@ public sealed class AdvisorLoop : IDisposable
         _shownActions.AddRange(d.Actions);
         _shownAutoIndex = r.AutoIndex;
         _shownSelection = d.Kind == DecisionKind.CardSelect ? r.Selection : null;
+        if (d.Kind == DecisionKind.CardSelect && r.Selection != null)
+        {
+            _activeSelectPrompt = r.Selection.Prompt;
+        }
         _shownSelKind = d.Context is CardSelectContext scx ? scx.Kind : CardSelectKind.Unknown;
         _shownPicked.Clear();
         if (d.Context is CardSelectContext scx2)
@@ -1266,6 +1333,7 @@ public sealed class AdvisorLoop : IDisposable
             _askedInCombat = IsCombatDecision(d);
             _askedSelection = r.Selection;
             _askedPicked = r.Selection != null ? (int[])r.Selection.Context.OptionPicked.Clone() : Array.Empty<int>();
+            _askedPickedCards = r.Selection != null ? r.Selection.Context.Picked.ToArray() : Array.Empty<CardModel>();
             _askedHash = hash;
             _askedStep = _step;
             _askedFloor = d.Episode?.Run?.TotalFloor ?? 0;
@@ -1304,6 +1372,7 @@ public sealed class AdvisorLoop : IDisposable
             InputLog.Events.Clear();
             return;
         }
+        Game.Assist.CancelPending(includeDispatched: false);
         int resolvedStep = _askedStep;
         _askedOpen = false;
         _askedHash = 0;
@@ -1317,23 +1386,29 @@ public sealed class AdvisorLoop : IDisposable
         _askedByAi = false;
         if (isSelect)
         {
-            // A card pick is scored when the prompt COMPLETES, never per click: ticking a candidate, opening its
-            // upgrade preview and unticking it again are UI operations on one and the same decision point.
-            if (byAi)
+            ScoreCardSelection(now, action, byAi);
+            if (!_askedSelection!.Prompt.IsOpen && ReferenceEquals(_activeSelectPrompt, _askedSelection.Prompt))
             {
-                _fitSelectAi = true;
+                _activeSelectPrompt = null;
             }
-            ScoreSelection(action);
         }
         else if (byAi)
         {
-            // The advisor itself played this step: drop the pending picks so the model is never measured against itself.
-            _fitAccum = null;
-            _fitSet = null;
+            // The advisor itself played this step: clear any stale selection session and never measure AI against itself.
+            _fit.ClearPendingCardSelect();
+            _activeSelectPrompt = null;
         }
         else if (action >= 0)
         {
-            ScoreAction(action);
+            _fit.RecordStep(
+                _askedInCombat ? FitDomain.Combat : FitDomain.Macro,
+                _askedFloor,
+                Labels.Kind(_askedKind),
+                _askedKind.ToString(),
+                action,
+                _askedReply,
+                _asked,
+                _askedLabels);
         }
         if (_cfg.LogDecisions)
         {
@@ -1462,11 +1537,8 @@ public sealed class AdvisorLoop : IDisposable
     public void NoteAiAction() => _askedByAi = true;
 
     /// <summary>
-    /// Keeps the statistic attached to the run and prunes abandoned futures. The run is identified by its Rng seed, so a
-    /// save that is reloaded into a brand-new RunState keeps every entry (steps are re-scored under their original keys,
-    /// which replaces instead of adds), while a genuinely new run starts from zero. Only a floor that is actually walked
-    /// BACKWARDS (a save loaded into an earlier point) drops that floor and everything after it, because the abandoned
-    /// future must not keep counting.
+    /// Keeps the unified fit statistic attached to the run and prunes abandoned timelines on seed changes, floor rollbacks,
+    /// same-floor save/load restarts, and combat round rollbacks.
     /// </summary>
     private void SyncFitRun()
     {
@@ -1480,694 +1552,94 @@ public sealed class AdvisorLoop : IDisposable
         {
             return;
         }
-        ulong seed = _fitSeed;
+        ulong seed = 0;
         try { seed = run.Rng.Seed; } catch { }
-        if (seed != _fitSeed)
+        CombatState? combatState = null;
+        int combatRound = 0;
+        try
         {
-            _fitSeed = seed;
-            _fit.Reset();
-            _lastFitFloor = 0;
-            _fitAccum = null;
-            _fitSet = null;
-            _fitSelectAi = false;
+            CombatManager? cm = CombatManager.Instance;
+            if (cm != null && cm.IsInProgress)
+            {
+                combatState = cm.DebugOnlyGetState();
+                combatRound = combatState?.RoundNumber ?? 0;
+            }
         }
-        int floor = run.TotalFloor;
-        if (floor <= 0)
-        {
-            return;
-        }
-        if (floor < _lastFitFloor)
-        {
-            _fit.PruneAtOrAboveFloor(floor);
-            _fitAccum = null;
-            _fitSet = null;
-            _fitSelectAi = false;
-        }
-        else if (floor != _lastFitFloor)
-        {
-            // Walking out of the room closes its screen (a shop has no Proceed button); its basket is already written.
-            _fitSet = null;
-        }
-        _lastFitFloor = floor;
+        catch { }
+        _fit.SyncRun(run, seed, run.TotalFloor, _scanner.Episode, combatState, combatRound);
     }
 
-    /// <summary>
-    /// Routes one resolved player action to the right kind of entry. Every screen is scored as one probability-mass
-    /// ratio against the option table frozen when the decision was first put on screen: a single choice compares its own
-    /// mass with the best option's, a multi-pick screen compares the mass of the whole taken set with the exact top-k of
-    /// that same frozen table, so the order of the clicks never moves the score.
-    /// </summary>
-    private void ScoreAction(int action)
-    {
-        switch (_askedKind)
-        {
-            case DecisionKind.Reward:
-            case DecisionKind.Shop:
-                // Free-take list (reward) and shop shelf: rows are scored as one basket against the shelf frozen when it
-                // was first acted on, so the model re-ranking the shrunken list after every take can never make the last
-                // row look like its own best option.
-                AccumulateBasket(action);
-                break;
-
-            case DecisionKind.CardSelect:
-                // Normally routed by ResolvePrevious as soon as the prompt's pick state changes; this is only the
-                // fallback for a plain single click whose prompt was already gone when the click was resolved.
-                if (_askedSelection != null)
-                {
-                    ScoreSelection(action);
-                }
-                break;
-
-            case DecisionKind.Treasure:
-                RecordFit(action, "I|" + _askedKind + "|" + _askedFloor + "|" + LabelAt(action), isCombat: false);
-                break;
-
-            case DecisionKind.Combat:
-                RecordFit(action, "S|" + _askedFloor + "|" + _askedStep, isCombat: true);
-                break;
-
-            case DecisionKind.Crystal:
-                // Revealing cells updates board knowledge after every click, so each reveal is scored against the model's
-                // updated policy for that step rather than a frozen initial table.
-                RecordFit(action, "C|" + _askedFloor + "|" + _askedStep, isCombat: false);
-                break;
-
-            default:
-                RecordFit(action, "G|" + _askedKind + "|" + _askedFloor + "|" + DecisionSignature(), isCombat: _askedInCombat);
-                break;
-        }
-    }
-
-    /// <summary>
-    /// One card-select prompt is ONE decision point, scored once when the prompt completes. Ticking a candidate, opening
-    /// its upgrade preview and unticking it again are pure UI operations: while the prompt is still open nothing is
-    /// written, only the option table is frozen at the first pick. The prompt's own final answer is then compared with
-    /// the exact top-k of that frozen table, so an unticked card can never leave a stale partial pick behind.
-    /// </summary>
-    private void ScoreSelection(int action)
+    private void ScoreCardSelection(ScanResult now, int action, bool byAi)
     {
         CardSelectBuilder sel = _askedSelection!;
         SelectionPrompt prompt = sel.Prompt;
-        string key = "G|" + DecisionKind.CardSelect + "|" + _askedFloor + "|" + SelectionSignature();
-        FitAccum? acc = _fitAccum;
-        if (acc != null && !string.Equals(acc.Key, key, StringComparison.Ordinal))
+        int pickedBefore = _askedPickedCards.Length > 0 ? _askedPickedCards.Length : 0;
+        if (pickedBefore == 0)
         {
-            acc = null;
-            _fitAccum = null;
-            _fitSelectAi = false;
+            for (int i = 0; i < _askedPicked.Length; i++)
+            {
+                pickedBefore += _askedPicked[i];
+            }
         }
+
+        List<int>? finalOrdinals = null;
+        List<string>? finalLabels = null;
+        List<object>? pickedAfterCards = null;
         if (prompt.IsOpen)
         {
-            if (_fitSelectAi)
+            if (now.Selection != null && ReferenceEquals(now.Selection.Prompt, sel.Prompt))
             {
-                return;
-            }
-            if (_fitAccum == null)
-            {
-                _fitAccum = new FitAccum
+                IReadOnlyList<CardModel> after = now.Selection.Context.Picked;
+                pickedAfterCards = new List<object>(after.Count);
+                for (int i = 0; i < after.Count; i++)
                 {
-                    Key = key,
-                    Floor = _askedFloor,
-                    Kind = Labels.Kind(DecisionKind.CardSelect),
-                    IsCombat = _askedInCombat,
-                };
+                    pickedAfterCards.Add(after[i]);
+                }
             }
-            SnapshotPicks(_fitAccum, a => a.Verb == Verb.SelectCard, a => a.Source.Index);
-            return;
-        }
-
-        List<CardModel>? final = ReadSelectionFinal(prompt);
-        bool ai = _fitSelectAi;
-        _fitSelectAi = false;
-        _fitAccum = null;
-        if (ai)
-        {
-            return;
-        }
-        if (final == null || acc == null || acc.Offered.Count == 0)
-        {
-            // A single-click prompt (no confirm step) whose answer is already final, or a prompt no reply ever
-            // described: judge the click itself against the reply that offered it.
-            if (action >= 0)
-            {
-                RecordFit(action, key, isCombat: _askedInCombat);
-            }
-            return;
-        }
-        CommitSelection(sel, acc, final, key);
-    }
-
-    /// <summary>Scores a completed card-select prompt: the mass of what it returned over the exact best-k of its frozen table.</summary>
-    private void CommitSelection(CardSelectBuilder sel, FitAccum? acc, List<CardModel> final, string key)
-    {
-        if (acc == null || acc.Offered.Count == 0)
-        {
-            // A forced click, or a prompt no reply ever described: nothing to judge.
-            return;
-        }
-        List<string> chosen = new List<string>(final.Count);
-        double takenMass = 0.0;
-        for (int i = 0; i < final.Count; i++)
-        {
-            int ordinal = sel.OrdinalOf(final[i]);
-            if (ordinal < 0 || !acc.Offered.TryGetValue(ordinal, out double p))
-            {
-                continue;
-            }
-            takenMass += p;
-            chosen.Add(acc.Labels.TryGetValue(ordinal, out string? lbl) ? lbl : final[i].Id.Entry);
-        }
-        if (final.Count > 0 && chosen.Count == 0)
-        {
-            return;
-        }
-
-        // Exact best-k of the frozen table (honouring how many copies a merged pile holds) plus the best "stop" row as a
-        // competing option, so taking cards when the model wanted to confirm/skip is not scored as a perfect set.
-        List<double> pool = new List<double>(acc.Offered.Count + 2);
-        foreach (KeyValuePair<int, double> kv in acc.Offered)
-        {
-            acc.Copies.TryGetValue(kv.Key, out int copies);
-            for (int c = 0; c < Math.Max(1, copies); c++)
-            {
-                pool.Add(kv.Value);
-            }
-        }
-        if (acc.StopProb > 0.0)
-        {
-            pool.Add(acc.StopProb);
-        }
-        if (pool.Count == 0)
-        {
-            return;
-        }
-        pool.Sort((x, y) => y.CompareTo(x));
-
-        string stopLabel = string.IsNullOrEmpty(acc.StopLabel) ? "Skip" : acc.StopLabel;
-        string chosenLabel;
-        double chosenMass;
-        int picks;
-        if (chosen.Count > 0)
-        {
-            chosenLabel = string.Join(" + ", chosen);
-            chosenMass = takenMass;
-            picks = chosen.Count;
         }
         else
         {
-            // Nothing picked: confirming/skipping an empty prompt IS the choice, judged against the same table.
-            chosenLabel = stopLabel;
-            chosenMass = acc.StopProb;
-            picks = 1;
-        }
-        double ideal = 0.0;
-        for (int i = 0; i < picks && i < pool.Count; i++)
-        {
-            ideal += pool[i];
-        }
-        if (ideal <= 1e-9)
-        {
-            return;
-        }
-
-        string topLabel = "";
-        double topProb = 0.0;
-        foreach (KeyValuePair<int, double> kv in acc.Offered)
-        {
-            if (kv.Value > topProb)
+            List<CardModel>? final = ReadSelectionFinal(prompt);
+            if (final != null)
             {
-                topProb = kv.Value;
-                topLabel = acc.Labels.TryGetValue(kv.Key, out string? tl) ? tl : "#" + kv.Key;
-            }
-        }
-        if (acc.StopProb > topProb)
-        {
-            topProb = acc.StopProb;
-            topLabel = stopLabel;
-        }
-
-        _fit.Set(
-            key,
-            Math.Clamp(chosenMass / ideal, 0.0, 1.0),
-            acc.EntropyNorm,
-            acc.Floor,
-            acc.Kind,
-            chosenLabel,
-            chosenMass / picks,
-            topLabel,
-            topProb,
-            isCombat: acc.IsCombat);
-    }
-
-    /// <summary>
-    /// A list screen where every row is taken with one click (reward list, shop shelf). The whole take is scored as ONE
-    /// basket against the table frozen when the screen was first acted on: the order of the takes never matters, and the
-    /// model re-ranking the shrunken list after every take cannot make the last row look optimal.
-    /// </summary>
-    private void AccumulateBasket(int action)
-    {
-        string kind = _askedKind.ToString();
-        FitSet? set = _fitSet;
-        if (set != null && (!string.Equals(set.Kind, kind, StringComparison.Ordinal) || set.Floor != _askedFloor))
-        {
-            // The previous screen is gone; its last basket is already written.
-            set = null;
-            _fitSet = null;
-        }
-        Verb? verb = action >= 0 && action < _asked.Count ? _asked[action].Verb : (Verb?)null;
-        if (verb is Verb.UsePotion or Verb.DiscardPotion)
-        {
-            RecordFit(action, "G|" + _askedKind + "|" + _askedFloor + "|" + DecisionSignature(), isCombat: false);
-            return;
-        }
-        bool take = verb == Verb.ChooseOption;
-        if (!take && set == null)
-        {
-            // Left the screen without taking anything: one ordinary decision on the untouched list.
-            RecordFit(action, "T|" + _askedKind + "|" + _askedFloor, isCombat: false);
-            return;
-        }
-        if (set == null)
-        {
-            set = new FitSet
-            {
-                Kind = kind,
-                Floor = _askedFloor,
-                KindLabel = Labels.Kind(_askedKind),
-                Key = "T|" + _askedKind + "|" + _askedFloor,
-            };
-            _fitSet = set;
-        }
-        if (set.Offered.Count == 0)
-        {
-            SnapshotOffered(set);
-        }
-        if (take)
-        {
-            int idx = FindUntakenOfferIndex(set, LabelAt(action));
-            if (idx < 0)
-            {
-                // A row that appeared after the snapshot (restocked) is left unjudged rather than guessed.
-                return;
-            }
-            set.TakenIndices.Add(idx);
-            set.Taken.Add(LabelAt(action));
-        }
-        CommitBasket();
-        if (!take)
-        {
-            // Leaving closes the basket.
-            _fitSet = null;
-        }
-    }
-
-    private static int FindUntakenOfferIndex(FitSet set, string label)
-    {
-        int bestIdx = -1;
-        double bestProb = -1.0;
-        for (int i = 0; i < set.Offered.Count; i++)
-        {
-            if (set.TakenIndices.Contains(i))
-            {
-                continue;
-            }
-            if (string.Equals(set.Offered[i].Label, label, StringComparison.Ordinal) && set.Offered[i].Prob > bestProb)
-            {
-                bestProb = set.Offered[i].Prob;
-                bestIdx = i;
-            }
-        }
-        return bestIdx;
-    }
-
-    /// <summary>
-    /// Writes one list screen as a basket: the mass of what was taken over the exact best-k of the frozen table, with the
-    /// Proceed/leave row counted as one competing option (so buying when the model wanted to save gold, or taking more
-    /// than the model wanted to take, is not scored as a perfect set).
-    /// </summary>
-    private void CommitBasket()
-    {
-        FitSet? set = _fitSet;
-        if (set == null || set.Offered.Count == 0)
-        {
-            return;
-        }
-        List<(string Label, double Prob, bool IsStop)> pool = new List<(string, double, bool)>(set.Offered.Count + 1);
-        for (int i = 0; i < set.Offered.Count; i++)
-        {
-            pool.Add((set.Offered[i].Label, set.Offered[i].Prob, false));
-        }
-        if (set.ProceedProb > 0.0)
-        {
-            pool.Add((string.IsNullOrEmpty(set.ProceedLabel) ? "Proceed" : set.ProceedLabel, set.ProceedProb, true));
-        }
-        pool.Sort((x, y) => y.Prob.CompareTo(x.Prob));
-
-        int picks = set.TakenIndices.Count;
-        double takenMass = 0.0;
-        for (int i = 0; i < picks; i++)
-        {
-            int idx = set.TakenIndices[i];
-            if (idx >= 0 && idx < set.Offered.Count)
-            {
-                takenMass += set.Offered[idx].Prob;
-            }
-        }
-        string chosenLabel = picks > 0 ? string.Join(" + ", set.Taken) : "";
-        if (picks == 0)
-        {
-            // Nothing taken: leaving IS the choice, judged against the best row of the same table.
-            int stop = pool.FindIndex(x => x.IsStop);
-            if (stop < 0)
-            {
-                return;
-            }
-            takenMass = pool[stop].Prob;
-            chosenLabel = pool[stop].Label;
-            picks = 1;
-        }
-        double ideal = 0.0;
-        for (int i = 0; i < picks && i < pool.Count; i++)
-        {
-            ideal += pool[i].Prob;
-        }
-        if (ideal <= 1e-9)
-        {
-            return;
-        }
-
-        _fit.Set(
-            set.Key,
-            Math.Clamp(takenMass / ideal, 0.0, 1.0),
-            set.EntropyNorm,
-            set.Floor,
-            set.KindLabel,
-            chosenLabel,
-            takenMass / Math.Max(1, picks),
-            pool[0].Label,
-            pool[0].Prob,
-            isCombat: false);
-    }
-
-    /// <summary>Freezes the probability of every row of a list screen the first time it is acted on.</summary>
-    private void SnapshotOffered(FitSet set)
-    {
-        if (_askedReply?["actions"] is not JsonArray acts)
-        {
-            return;
-        }
-        int unbanned = 0;
-        double shannon = 0.0;
-        for (int i = 0; i < acts.Count; i++)
-        {
-            if (acts[i] is not JsonObject a || a["banned"]?.GetValue<bool>() == true)
-            {
-                continue;
-            }
-            if (a["row"] is not JsonValue rv || !rv.TryGetValue(out int row))
-            {
-                continue;
-            }
-            if (row < 0 || row >= _asked.Count)
-            {
-                continue;
-            }
-            unbanned++;
-            double prob = Num(a["prob"]) ?? 0.0;
-            if (prob > 1e-12)
-            {
-                shannon -= prob * Math.Log(prob);
-            }
-            if (_asked[row].Verb == Verb.ChooseOption)
-            {
-                set.Offered.Add((LabelAt(row), prob));
-            }
-            else if (_asked[row].Verb == Verb.Proceed)
-            {
-                set.ProceedProb = prob;
-                set.ProceedLabel = LabelAt(row);
-            }
-        }
-        if (unbanned <= 1)
-        {
-            // UXGuard masked everything down to a single unbanned row: a forced click, not a real choice.
-            set.Offered.Clear();
-            return;
-        }
-        // Normalised by the entropy of a uniform choice over the same N rows, so a confident policy over a wide list
-        // keeps a high weight instead of collapsing to the floor the way a fixed ln(2) denominator made it.
-        set.EntropyNorm = Math.Clamp(shannon / Math.Log(unbanned), 0.0, 1.0);
-    }
-
-    private string LabelAt(int action) =>
-        action >= 0 && action < _askedLabels.Count ? _askedLabels[action] : "#" + action;
-
-    /// <summary>
-    /// Freezes the pickable rows of the currently asked screen. Called on every pick state of one prompt: the option
-    /// table is frozen at the FIRST pick (a later state re-ranks a shrunken list, which would always make the remaining
-    /// candidate look optimal), while the best stop/confirm row is kept up to date because a confirm button only becomes
-    /// a legal action once the minimum number of picks is reached.
-    /// </summary>
-    private void SnapshotPicks(FitAccum acc, Func<LegalAction, bool> isPick, Func<LegalAction, int> keyOf)
-    {
-        if (_askedReply?["actions"] is not JsonArray acts)
-        {
-            return;
-        }
-        bool freeze = acc.Offered.Count == 0;
-        int unbanned = 0;
-        double shannon = 0.0;
-        for (int i = 0; i < acts.Count; i++)
-        {
-            if (acts[i] is not JsonObject a || a["banned"]?.GetValue<bool>() == true)
-            {
-                continue;
-            }
-            if (a["row"] is not JsonValue rv || !rv.TryGetValue(out int row))
-            {
-                continue;
-            }
-            if (row < 0 || row >= _asked.Count)
-            {
-                continue;
-            }
-            unbanned++;
-            double prob = Num(a["prob"]) ?? 0.0;
-            if (prob > 1e-12)
-            {
-                shannon -= prob * Math.Log(prob);
-            }
-            if (!isPick(_asked[row]))
-            {
-                // Skip / confirm / cancel are the "stop choosing here" rows: they compete with the picks in the
-                // best-k pool, so taking cards when the model wanted to stop cannot score a perfect set.
-                if (_asked[row].Verb is Verb.Skip or Verb.ConfirmSelection or Verb.Cancel && prob > acc.StopProb)
+                finalOrdinals = new List<int>(final.Count);
+                finalLabels = new List<string>(final.Count);
+                pickedAfterCards = new List<object>(final.Count);
+                for (int i = 0; i < final.Count; i++)
                 {
-                    acc.StopProb = prob;
-                    acc.StopLabel = LabelAt(row);
-                }
-                continue;
-            }
-            if (!freeze)
-            {
-                continue;
-            }
-            int ordinal = keyOf(_asked[row]);
-            acc.Offered[ordinal] = prob;
-            acc.Labels[ordinal] = LabelAt(row);
-            acc.Copies.TryAdd(ordinal, 1);
-        }
-        if (unbanned <= 1)
-        {
-            if (freeze)
-            {
-                acc.Offered.Clear();
-            }
-            return;
-        }
-        if (!freeze)
-        {
-            return;
-        }
-        // Merged pile options stand for several identical instances, so the best-k pool must honour that count.
-        if (_askedSelection != null)
-        {
-            CardSelectContext ctx = _askedSelection.Context;
-            IReadOnlyList<CardModel> opts = ctx.Options;
-            for (int i = 0; i < opts.Count; i++)
-            {
-                if (acc.Offered.ContainsKey(i) && ctx.OptionCounts != null && i < ctx.OptionCounts.Count)
-                {
-                    acc.Copies[i] = Math.Max(1, ctx.OptionCounts[i]);
+                    pickedAfterCards.Add(final[i]);
+                    finalLabels.Add(Labels.Card(final[i]));
+                    int ord = sel.OrdinalOf(final[i]);
+                    if (ord >= 0)
+                    {
+                        finalOrdinals.Add(ord);
+                    }
                 }
             }
         }
-        acc.EntropyNorm = Math.Clamp(shannon / Math.Log(unbanned), 0.0, 1.0);
-    }
 
-    /// <summary>One visible option of a reply: the merged probability of every action that renders identically.</summary>
-    private struct ReplyRow
-    {
-        public string Label;
-        public double Prob;
-        public bool HasChosen;
-    }
-
-    /// <summary>
-    /// Collapses the unbanned reply actions exactly like the HUD (same visible label and delta_logit share their mass),
-    /// so scoring, entropy weighting and the list on screen always agree.
-    /// </summary>
-    private List<ReplyRow> ReplyRows(int chosenRow)
-    {
-        List<ReplyRow> rows = new List<ReplyRow>(8);
-        if (_askedReply?["actions"] is not JsonArray acts)
-        {
-            return rows;
-        }
-        List<double> deltas = new List<double>(8);
-        for (int i = 0; i < acts.Count; i++)
-        {
-            if (acts[i] is not JsonObject a || a["banned"]?.GetValue<bool>() == true)
-            {
-                continue;
-            }
-            if (a["row"] is not JsonValue rv || !rv.TryGetValue(out int row))
-            {
-                continue;
-            }
-            double prob = Num(a["prob"]) ?? 0.0;
-            double delta = Num(a["delta_logit"]) ?? 0.0;
-            string label = LabelAt(row);
-            int g = -1;
-            for (int j = 0; j < rows.Count; j++)
-            {
-                if (string.Equals(rows[j].Label, label, StringComparison.Ordinal) && Math.Abs(deltas[j] - delta) < 1e-5)
-                {
-                    g = j;
-                    break;
-                }
-            }
-            if (g >= 0)
-            {
-                ReplyRow merged = rows[g];
-                merged.Prob += prob;
-                merged.HasChosen |= row == chosenRow;
-                rows[g] = merged;
-            }
-            else
-            {
-                rows.Add(new ReplyRow { Label = label, Prob = prob, HasChosen = row == chosenRow });
-                deltas.Add(delta);
-            }
-        }
-        return rows;
-    }
-
-    /// <summary>
-    /// Reads the taken row's probability and the best legal row's probability out of the reply for this decision point,
-    /// collapsing identical actions (same label and delta_logit, matching the HUD display) so duplicate cards in hand
-    /// share their combined probability mass. Returns false when fewer than two distinct unbanned options exist.
-    /// </summary>
-    private bool TryScore(int action, out double pChosen, out double pBest, out double entropy, out string topLabel)
-    {
-        pChosen = 0.0;
-        pBest = 0.0;
-        entropy = 0.0;
-        topLabel = "";
-        List<ReplyRow> rows = ReplyRows(action);
-        if (rows.Count <= 1)
-        {
-            // A forced click (one unbanned row) is not a decision.
-            return false;
-        }
-        bool found = false;
-        double shannon = 0.0;
-        for (int i = 0; i < rows.Count; i++)
-        {
-            double p = rows[i].Prob;
-            if (rows[i].HasChosen)
-            {
-                pChosen = p;
-                found = true;
-            }
-            if (p > pBest)
-            {
-                pBest = p;
-                topLabel = rows[i].Label;
-            }
-            if (p > 1e-12)
-            {
-                shannon -= p * Math.Log(p);
-            }
-        }
-        if (!found || pBest <= 0.0)
-        {
-            return false;
-        }
-        // Calibrated certainty weight: a uniform choice over the same N options is the most uncertain a decision of this
-        // width can be, so it saturates entropy_norm to 1.0 and a sharp policy keeps a high weight instead of a fixed
-        // ln(2) denominator flattening every screen with more than two options down to the floor.
-        entropy = Math.Clamp(shannon / Math.Log(rows.Count), 0.0, 1.0);
-        return true;
-    }
-
-    private void RecordFit(int action, string key, bool isCombat = false)
-    {
-        if (!TryScore(action, out double pChosen, out double pBest, out double entropy, out string topLabel) || pBest <= 0.0)
-        {
-            return;
-        }
-        string chosenLabel = action < _askedLabels.Count ? _askedLabels[action] : "#" + action;
-        _fit.Set(key, pChosen / pBest, entropy, _askedFloor, Labels.Kind(_askedKind), chosenLabel, pChosen, topLabel, pBest, isCombat);
-    }
-
-    /// <summary>FNV-1a over the visible action labels: identifies one decision point by what it actually offered.</summary>
-    private string DecisionSignature()
-    {
-        uint h = 2166136261u;
-        for (int i = 0; i < _askedLabels.Count; i++)
-        {
-            string s = _askedLabels[i] ?? "";
-            for (int c = 0; c < s.Length; c++)
-            {
-                h = (h ^ s[c]) * 16777619u;
-            }
-            h = (h ^ '\u0001') * 16777619u;
-        }
-        return h.ToString("x8");
-    }
-
-    /// <summary>
-    /// Identifies the card-select prompt itself (kind, pick budget and the candidate list) instead of its action labels,
-    /// which carry a "(N left)" counter that changes with every pick.
-    /// </summary>
-    private string SelectionSignature()
-    {
-        CardSelectBuilder? sel = _askedSelection;
-        if (sel == null)
-        {
-            return "-";
-        }
-        CardSelectContext ctx = sel.Context;
-        System.Text.StringBuilder sb = new System.Text.StringBuilder(96);
-        sb.Append((int)ctx.Kind).Append(':').Append(ctx.MaxSelect);
-        IReadOnlyList<CardModel> opts = ctx.Options;
-        for (int i = 0; i < opts.Count; i++)
-        {
-            sb.Append('|').Append(opts[i]?.Id?.Entry ?? "?");
-        }
-        uint h = 2166136261u;
-        for (int i = 0; i < sb.Length; i++)
-        {
-            h = (h ^ sb[i]) * 16777619u;
-        }
-        return h.ToString("x8");
+        _fit.HandleCardSelect(
+            prompt,
+            prompt.IsOpen,
+            byAi,
+            _askedInCombat ? FitDomain.Combat : FitDomain.Macro,
+            _askedFloor,
+            Labels.Kind(DecisionKind.CardSelect),
+            action,
+            pickedBefore,
+            sel.Context.OptionCounts,
+            _askedReply,
+            _asked,
+            _askedLabels,
+            finalOrdinals,
+            finalLabels,
+            pickedAfterCards);
     }
 
     /// <summary>HUD tooltip body: decision count plus the three largest player/model disagreements of this run.</summary>
     private string FitTooltip()
     {
-        string key = $"{_fit.Count}|{_fit.Perfect}|{_fit.SyncRate:0.0000}|{_fit.CombatCount}|{_fit.CombatSyncRate:0.0000}|{_fit.MacroCount}|{_fit.MacroSyncRate:0.0000}";
+        string key = $"{Labels.Chinese}|{_fit.Count}|{_fit.Perfect}|{_fit.HasBothDomains}|{_fit.SyncRate:0.0000}|{_fit.CombatCount}|{_fit.CombatSyncRate:0.0000}|{_fit.MacroCount}|{_fit.MacroSyncRate:0.0000}";
         if (key == _fitTipKey)
         {
             return _fitTipCache;
@@ -2188,23 +1660,26 @@ public sealed class AdvisorLoop : IDisposable
         bool zh = Labels.Chinese;
         System.Text.StringBuilder sb = new System.Text.StringBuilder(384);
         double totalRate = _fit.SyncRate ?? 0.0;
+        string balanceNote = _fit.HasBothDomains
+            ? (zh ? " · 战斗/宏观各占 50%" : " · 50% Combat / 50% Macro")
+            : "";
         sb.Append(zh
-            ? $"【本局拟合度】{(totalRate * 100.0):0.0}%（按 AI 把握程度加权的手操认可度）\n统计范围：本局全部手操决策（F9/F10 接管不计）\n累计 {_fit.Count} 步 · 与 AI 首选一致 {_fit.Perfect} 步（{(_fit.Count > 0 ? _fit.Perfect * 100.0 / _fit.Count : 0.0):0.0}%）"
-            : $"【Run Fit】{(totalRate * 100.0):0.0}% (policy-weighted agreement)\nScope: every manual decision of this run (F9/F10 excluded)\n{_fit.Count} steps · {_fit.Perfect} matched the AI top pick ({(_fit.Count > 0 ? _fit.Perfect * 100.0 / _fit.Count : 0.0):0.0}%)");
+            ? $"【本局拟合度】{(totalRate * 100.0):0.0}%（按 AI 把握程度加权{balanceNote}）\n统计范围：本局全部手操决策（F9/F10 接管不计）\n累计 {_fit.Count} 步 · 与 AI 首选一致 {_fit.Perfect} 步（{(_fit.Count > 0 ? _fit.Perfect * 100.0 / _fit.Count : 0.0):0.0}%）"
+            : $"【Run Fit】{(totalRate * 100.0):0.0}% (policy-weighted{balanceNote})\nScope: every manual decision of this run (F9/F10 excluded)\n{_fit.Count} steps · {_fit.Perfect} matched the AI top pick ({(_fit.Count > 0 ? _fit.Perfect * 100.0 / _fit.Count : 0.0):0.0}%)");
 
         if (_fit.CombatCount > 0 && _fit.CombatSyncRate.HasValue)
         {
             double cr = _fit.CombatSyncRate.Value;
             sb.Append('\n').Append(zh
-                ? $"├ 战术出牌 {(cr * 100.0):0.0}% · {_fit.CombatCount} 步（一致 {_fit.CombatPerfect} 步）"
-                : $"├ Combat tactics {(cr * 100.0):0.0}% · {_fit.CombatCount} steps ({_fit.CombatPerfect} matched)");
+                ? $"├ 战斗拟合 {(cr * 100.0):0.0}% · {_fit.CombatCount} 步（一致 {_fit.CombatPerfect} 步）"
+                : $"├ Combat fit {(cr * 100.0):0.0}% · {_fit.CombatCount} steps ({_fit.CombatPerfect} matched)");
         }
         if (_fit.MacroCount > 0 && _fit.MacroSyncRate.HasValue)
         {
             double mr = _fit.MacroSyncRate.Value;
             sb.Append('\n').Append(zh
-                ? $"└ 局外构筑 {(mr * 100.0):0.0}% · {_fit.MacroCount} 步（一致 {_fit.MacroPerfect} 步）"
-                : $"└ Deck & path {(mr * 100.0):0.0}% · {_fit.MacroCount} steps ({_fit.MacroPerfect} matched)");
+                ? $"└ 宏观拟合 {(mr * 100.0):0.0}% · {_fit.MacroCount} 步（一致 {_fit.MacroPerfect} 步）"
+                : $"└ Macro fit {(mr * 100.0):0.0}% · {_fit.MacroCount} steps ({_fit.MacroPerfect} matched)");
         }
 
         IReadOnlyList<FitTracker.WorstStep> worst = _fit.Worst;
@@ -2216,9 +1691,12 @@ public sealed class AdvisorLoop : IDisposable
             for (int i = 0; i < worst.Count; i++)
             {
                 FitTracker.WorstStep w = worst[i];
+                string domainTag = w.Domain == FitDomain.Combat
+                    ? (zh ? "战斗" : "Combat")
+                    : (zh ? "宏观" : "Macro");
                 sb.Append('\n').Append(zh
-                    ? $"· {w.Kind} · 第{w.Floor}层：你「{w.Chosen}」({w.ChosenProb * 100:0.#}%)，AI 首选「{w.Top}」({w.TopProb * 100:0.#}%) » 认可度 {w.Score * 100:0.#}%"
-                    : $"· {w.Kind} · floor {w.Floor}: you 「{w.Chosen}」({w.ChosenProb * 100:0.#}%), AI 「{w.Top}」({w.TopProb * 100:0.#}%) » fit {w.Score * 100:0.#}%");
+                    ? $"· [{domainTag}] {w.Kind} · 第{w.Floor}层：你「{w.Chosen}」({w.ChosenProb * 100:0.#}%)，AI 首选「{w.Top}」({w.TopProb * 100:0.#}%) » 认可度 {w.Score * 100:0.#}%"
+                    : $"· [{domainTag}] {w.Kind} · floor {w.Floor}: you 「{w.Chosen}」({w.ChosenProb * 100:0.#}%), AI 「{w.Top}」({w.TopProb * 100:0.#}%) » fit {w.Score * 100:0.#}%");
             }
         }
         return sb.ToString();
@@ -2298,12 +1776,7 @@ public sealed class AdvisorLoop : IDisposable
                     }
                     _lastHash = 0;
                     _reply = null;
-                    _askedOpen = false;
-                    _askedHash = 0;
-                    _askedStep = -1;
-                    _prevAction = -1;
-                    _prevStepId = -1;
-                    _shownMapPeek = false;
+                    InvalidateAskedState(clearCardSelect: false);
                 }
                 _serverError = "";
                 if (_shownState == ScanState.Ask && _step > 0)
@@ -2509,6 +1982,10 @@ public sealed class AdvisorLoop : IDisposable
         {
             SyncAutoplayBadge();
             return;
+        }
+        if (!enabled)
+        {
+            Game.Assist.CancelPending(includeDispatched: false);
         }
         _autoPlay.Enabled = enabled;
         _autoPlay.ResetPending();
@@ -2721,9 +2198,9 @@ public sealed class AdvisorLoop : IDisposable
         _ => true,
     };
 
-    /// <summary>A decision raised inside combat: a COMBAT frame, or a card pick whose combat flag is set.</summary>
+    /// <summary>A decision raised inside combat: single source of truth shared with <see cref="FitTracker"/>.</summary>
     private static bool IsCombatDecision(Decision d) =>
-        d.Kind == DecisionKind.Combat || (d.Context is CardSelectContext cs && cs.InCombat);
+        FitTracker.ResolveDomain(d) == FitDomain.Combat;
 
     private void MarkOnGameUi(IReadOnlyList<(HudRow row, int count, int first, int firstOrder)> merged)
     {
@@ -2811,6 +2288,7 @@ public sealed class AdvisorLoop : IDisposable
         "popup" => "弹窗",
         "paused" => "已暂停",
         "overlay" => "界面打开中",
+        "event dialogue" => "对话中",
         "event loading" => "事件加载中",
         "rest" => "火堆动画中",
         "card select" => "选牌准备中",
