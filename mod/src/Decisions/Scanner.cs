@@ -206,14 +206,9 @@ public sealed class Scanner
                 AsyncActivityTracker.Clear();
                 DrawKnowledgeTracker.ResetTransientState();
             }
-            else
-            {
-                EnsureRunContext();
-            }
             r.State = ScanState.NoRun;
             return r;
         }
-        EnsureRunContext();
         if (run.Players.Count != 1)
         {
             r.State = ScanState.Multiplayer;
@@ -234,11 +229,12 @@ public sealed class Scanner
         }
         Player me = run.Players[0];
         r.State = ScanState.Busy;
-        if (rm.IsChangingRooms || (NMapScreen.Instance?.IsTraveling ?? false))
+        if (rm.IsChangingRooms || (NMapScreen.Instance?.IsTraveling ?? false) || run.CurrentRoom == null)
         {
             r.Note = "room change";
             return r;
         }
+        EnsureRunContext();
         bool built;
         var openModal = NModalContainer.Instance?.OpenModal;
         if (openModal != null)

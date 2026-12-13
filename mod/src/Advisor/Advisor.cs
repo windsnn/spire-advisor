@@ -13,7 +13,10 @@ using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Decisions;
 using SpireAdvisor.Game;
@@ -1308,7 +1311,7 @@ public sealed class AdvisorLoop : IDisposable
             return;
         }
         LastScan = r;
-        SyncFitRun();
+        SyncFitRun(r);
         if (!_askedOpen && _activeSelectPrompt != null && !_activeSelectPrompt.IsOpen)
         {
             FinalizeActiveCardSelectIfClosed();
@@ -1483,6 +1486,14 @@ public sealed class AdvisorLoop : IDisposable
         if (!holdAsked)
         {
             ResolvePrevious(r);
+        }
+        if (!_askedOpen && d.Episode?.Run is { } settledRun && settledRun.CurrentRoom is { } settledRoom)
+        {
+            _fit.CaptureCheckpoint(
+                settledRun.CurrentActIndex,
+                settledRun.VisitedMapCoords?.Count ?? -1,
+                settledRun.TotalFloor,
+                settledRoom.IsPreFinished);
         }
         _shownState = r.State;
         _shownKind = d.Kind;
@@ -2145,27 +2156,48 @@ public sealed class AdvisorLoop : IDisposable
     }
 
     /// <summary>
-    /// Marks the current ASK decision as executed by the advisor itself (F9 assist / F10 auto-play) so the player/model
-    /// fit statistic never counts the model's own output as a player choice.
-    /// </summary>
-    public void NoteAiAction() => _askedByAi = true;
-
-    /// <summary>
     /// Keeps the unified fit statistic attached to the run and prunes abandoned timelines on seed changes, floor rollbacks,
-    /// same-floor save/load restarts, and combat round rollbacks.
+    /// same-floor save/load restarts, and combat round rollbacks. Waits until the run scene and room transition have
+    /// settled so save/load reloads never observe a stale pre-AppendToMapPointHistory <see cref="RunState.TotalFloor"/>.
     /// </summary>
-    private void SyncFitRun()
+    private void SyncFitRun(ScanResult scan)
     {
         RunState? run = null;
-        try { run = RunManager.Instance?.DebugOnlyGetState(); } catch { }
+        RunManager? rm = null;
+        try
+        {
+            rm = RunManager.Instance;
+            run = rm?.DebugOnlyGetState();
+        }
+        catch { }
+
+        if (run == null)
+        {
+            PotionStash.SyncRun(null);
+            return;
+        }
+        if (run.Players.Count != 1 || scan.State is ScanState.NoRun or ScanState.Multiplayer)
+        {
+            return;
+        }
+        bool roomSettled = false;
+        try
+        {
+            roomSettled = rm != null
+                && NRun.Instance != null
+                && !rm.IsChangingRooms
+                && !(NMapScreen.Instance?.IsTraveling ?? false)
+                && run.CurrentRoom != null;
+        }
+        catch { }
+        if (!roomSettled)
+        {
+            return;
+        }
 
         // Rolls the potion stash back when a save is loaded, so SL can never hand out a duplicate potion.
         PotionStash.SyncRun(run);
 
-        if (run == null || run.Players.Count != 1)
-        {
-            return;
-        }
         ulong seed = 0;
         try { seed = run.Rng.Seed; } catch { }
         CombatState? combatState = null;
@@ -2180,7 +2212,30 @@ public sealed class AdvisorLoop : IDisposable
             }
         }
         catch { }
-        _fit.SyncRun(run, seed, run.TotalFloor, _scanner.Episode, combatState, combatRound);
+        int actIndex = 0;
+        int visitedCount = -1;
+        bool isPreFinished = false;
+        bool isPreFinishedCombat = false;
+        try
+        {
+            actIndex = run.CurrentActIndex;
+            visitedCount = run.VisitedMapCoords?.Count ?? -1;
+            AbstractRoom? room = run.CurrentRoom;
+            isPreFinished = room?.IsPreFinished ?? false;
+            isPreFinishedCombat = room is CombatRoom;
+        }
+        catch { }
+        _fit.SyncRun(
+            run,
+            seed,
+            run.TotalFloor,
+            _scanner.Episode,
+            combatState,
+            combatRound,
+            actIndex,
+            visitedCount,
+            isPreFinished,
+            isPreFinishedCombat);
     }
 
     private void ScoreCardSelection(ScanResult now, int action, bool byAi, long askedSerial)

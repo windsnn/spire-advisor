@@ -106,6 +106,7 @@ public sealed class FitTracker
 
     private sealed class Entry
     {
+        public long Seq;
         public FitDomain Domain;
         public double Score;
         public double Weight;
@@ -142,6 +143,7 @@ public sealed class FitTracker
 
     private sealed class CardSelectSession
     {
+        public long Seq;
         public object Token = null!;
         public FitDomain Domain;
         public int Floor;
@@ -155,6 +157,7 @@ public sealed class FitTracker
 
     private sealed class StagedStep
     {
+        public long Seq;
         public object? PromptToken;
         public object? RewardRef;
         public ulong OfferHash;
@@ -171,6 +174,7 @@ public sealed class FitTracker
 
     private sealed class PendingReplyEntry
     {
+        public long Seq;
         public string Key = "";
         public long Serial;
         public FitDomain Domain;
@@ -181,6 +185,20 @@ public sealed class FitTracker
         public IReadOnlyList<LegalAction> Actions = Array.Empty<LegalAction>();
         public IReadOnlyList<string> Labels = Array.Empty<string>();
     }
+
+    private readonly struct SaveCheckpoint
+    {
+        public readonly long Seq;
+        public readonly int Floor;
+
+        public SaveCheckpoint(long seq, int floor)
+        {
+            Seq = seq;
+            Floor = floor;
+        }
+    }
+
+    private readonly record struct SaveCheckpointKey(int ActIndex, int VisitedCount, bool IsPreFinished);
 
     private const int MaxWorst = 3;
     private const int MaxEntries = 4096;
@@ -194,14 +212,17 @@ public sealed class FitTracker
     private readonly Dictionary<long, PendingReplyEntry> _pendingReplies = new Dictionary<long, PendingReplyEntry>();
     private readonly Queue<long> _pendingReplyOrder = new Queue<long>(16);
     private readonly List<CardSelectSession> _pendingCardSelectCommits = new List<CardSelectSession>(4);
+    private readonly Dictionary<SaveCheckpointKey, SaveCheckpoint> _checkpoints = new Dictionary<SaveCheckpointKey, SaveCheckpoint>();
     private readonly object _lock = new object();
 
     private object? _lastRunToken;
     private object? _lastCombatToken;
     private ulong _seed;
+    private long _seq;
     private int _lastFloor;
     private int _lastEpisode = -1;
     private int _lastCombatRound;
+    private bool _lastPreFinished;
     private CardSelectSession? _cardSelect;
     private StagedStep? _pendingParent;
     private StagedStep? _pendingProceed;
@@ -368,18 +389,30 @@ public sealed class FitTracker
             : FitDomain.Macro;
 
     /// <summary>
-    /// Synchronizes run identity and prunes abandoned timelines (including floor-0 SL restarts, same-floor save/load
-    /// restarts via RunState reference change, and same-combat round rollbacks without misclassifying multi-fight floors).
+    /// Synchronizes run identity and prunes abandoned timelines on seed changes, floor rollbacks, save/load reloads
+    /// (restoring back to the exact save checkpoint when known, or falling back to floor pruning while preserving
+    /// already-won combat records on pre-finished reward reloads), and same-combat round rollbacks.
     /// </summary>
     public void SyncRun(ulong seed, int floor, int episode, int combatRound = 0) =>
         SyncRun(null, seed, floor, episode, null, combatRound);
 
-    public void SyncRun(object? runToken, ulong seed, int floor, int episode, object? combatToken = null, int combatRound = 0)
+    public void SyncRun(
+        object? runToken,
+        ulong seed,
+        int floor,
+        int episode,
+        object? combatToken = null,
+        int combatRound = 0,
+        int actIndex = 0,
+        int visitedCount = -1,
+        bool isPreFinished = false,
+        bool isPreFinishedCombat = false)
     {
         lock (_lock)
         {
             bool runInstanceChanged = runToken != null && _lastRunToken != null && !ReferenceEquals(runToken, _lastRunToken);
             bool episodeChanged = episode != _lastEpisode;
+            bool reloaded = runInstanceChanged || episodeChanged;
 
             if (seed != _seed)
             {
@@ -389,16 +422,19 @@ public sealed class FitTracker
                 _lastEpisode = episode;
                 _lastCombatRound = 0;
                 _lastCombatToken = null;
+                _lastPreFinished = false;
                 _lastRunToken = runToken;
+                reloaded = false;
             }
             if (floor <= 0)
             {
-                if (runInstanceChanged || episodeChanged)
+                if (reloaded)
                 {
                     ClearLocked();
                     _lastFloor = 0;
                     _lastCombatRound = 0;
                     _lastCombatToken = null;
+                    _lastPreFinished = false;
                 }
                 _lastEpisode = episode;
                 if (runToken != null)
@@ -408,26 +444,57 @@ public sealed class FitTracker
                 return;
             }
 
-            bool floorMovedBack = floor < _lastFloor;
-            bool reloadedIntoSameOrEarlierFloor = (runInstanceChanged || episodeChanged)
-                && floor <= _lastFloor
-                && HasEntriesAtOrAboveFloorLocked(floor);
+            bool hasCheckpoint = false;
+            SaveCheckpoint checkpoint = default;
+            SaveCheckpointKey cpKey = default;
+            if (visitedCount >= 0)
+            {
+                cpKey = new SaveCheckpointKey(actIndex, visitedCount, isPreFinished);
+                hasCheckpoint = _checkpoints.TryGetValue(cpKey, out checkpoint);
+            }
 
+            bool floorMovedBack = floor < _lastFloor;
             bool sameCombat = combatToken != null && _lastCombatToken != null && ReferenceEquals(combatToken, _lastCombatToken);
             bool allowLegacyRoundCheck = combatToken == null && _lastCombatToken == null;
-            bool combatRolledBack = (sameCombat || allowLegacyRoundCheck)
+            bool combatRolledBack = !reloaded
+                && (sameCombat || allowLegacyRoundCheck)
                 && combatRound > 0
                 && _lastCombatRound > 0
                 && floor == _lastFloor
                 && combatRound < _lastCombatRound;
 
-            if (floorMovedBack || reloadedIntoSameOrEarlierFloor || combatRolledBack)
+            if (reloaded)
+            {
+                if (hasCheckpoint)
+                {
+                    PruneAfterSeqLocked(checkpoint.Seq, floor);
+                    _cardSelect = null;
+                    _pendingParent = null;
+                    _pendingProceed = null;
+                    _deferredRewardSkips.Clear();
+                }
+                else if (floorMovedBack || (floor <= _lastFloor && HasEntriesAtOrAboveFloorLocked(floor)))
+                {
+                    PruneAtOrAboveFloorLocked(floor, preserveCombatAtFloor: isPreFinished && isPreFinishedCombat);
+                    _cardSelect = null;
+                    _pendingParent = null;
+                    _pendingProceed = null;
+                    _deferredRewardSkips.Clear();
+                }
+                _lastPreFinished = isPreFinished;
+            }
+            else if (floorMovedBack || combatRolledBack)
             {
                 PruneAtOrAboveFloorLocked(floor);
                 _cardSelect = null;
                 _pendingParent = null;
                 _pendingProceed = null;
                 _deferredRewardSkips.Clear();
+            }
+
+            if (!isPreFinished)
+            {
+                _lastPreFinished = false;
             }
 
             _lastFloor = floor;
@@ -441,6 +508,36 @@ public sealed class FitTracker
         }
     }
 
+    /// <summary>
+    /// Captures the save checkpoint for the settled room state once any previous-room transition decision has been
+    /// resolved and recorded. Non-pre-finished checkpoints are recorded once on first settled entry; pre-finished
+    /// checkpoints are updated whenever the room transitions into <c>IsPreFinished</c>.
+    /// </summary>
+    public void CaptureCheckpoint(int actIndex, int visitedCount, int floor, bool isPreFinished)
+    {
+        if (visitedCount < 0 || floor <= 0)
+        {
+            return;
+        }
+        lock (_lock)
+        {
+            SaveCheckpointKey key = new SaveCheckpointKey(actIndex, visitedCount, isPreFinished);
+            if (!isPreFinished)
+            {
+                _lastPreFinished = false;
+                if (!_checkpoints.ContainsKey(key))
+                {
+                    _checkpoints[key] = new SaveCheckpoint(_seq, floor);
+                }
+            }
+            else if (!_lastPreFinished || !_checkpoints.ContainsKey(key))
+            {
+                _lastPreFinished = true;
+                _checkpoints[key] = new SaveCheckpoint(_seq, floor);
+            }
+        }
+    }
+
     public void Reset()
     {
         lock (_lock)
@@ -450,6 +547,7 @@ public sealed class FitTracker
             _lastFloor = 0;
             _lastEpisode = -1;
             _lastCombatRound = 0;
+            _lastPreFinished = false;
             _lastRunToken = null;
             _lastCombatToken = null;
         }
@@ -497,11 +595,12 @@ public sealed class FitTracker
     {
         lock (_lock)
         {
-            _pendingParent = MakeStagedStep(promptToken, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial);
+            _pendingParent = MakeStagedStep(++_seq, promptToken, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial);
         }
     }
 
     private static StagedStep MakeStagedStep(
+        long seq,
         object? promptToken,
         object? rewardRef,
         FitDomain domain,
@@ -517,6 +616,7 @@ public sealed class FitTracker
     {
         return new StagedStep
         {
+            Seq = seq,
             PromptToken = promptToken,
             RewardRef = rewardRef,
             OfferHash = offerHash,
@@ -538,6 +638,7 @@ public sealed class FitTracker
         {
             return;
         }
+        long seq = step.Seq > 0 ? step.Seq : ++_seq;
         if (step.Reply == null)
         {
             if (step.ReplySerial > 0)
@@ -545,6 +646,7 @@ public sealed class FitTracker
                 string pendingKey = NextKeyLocked(step.Domain, step.KindCode, step.Floor);
                 EnqueuePendingReplyLocked(new PendingReplyEntry
                 {
+                    Seq = seq,
                     Key = pendingKey,
                     Serial = step.ReplySerial,
                     Domain = step.Domain,
@@ -567,7 +669,7 @@ public sealed class FitTracker
         double score = Math.Clamp(chosen.Prob / frame.TopProb, 0.0, 1.0);
         double weight = ApplyStrategicWeight(step.Domain, step.KindCode, frame.Weight);
         string key = NextKeyLocked(step.Domain, step.KindCode, step.Floor);
-        PutEntryLocked(key, step.Domain, score, weight, step.Floor, step.KindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb);
+        PutEntryLocked(key, step.Domain, score, weight, step.Floor, step.KindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb, seq);
     }
 
     public void CommitPendingParent(object promptToken)
@@ -613,7 +715,7 @@ public sealed class FitTracker
     {
         lock (_lock)
         {
-            StagedStep step = MakeStagedStep(null, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial, offerHash);
+            StagedStep step = MakeStagedStep(++_seq, null, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial, offerHash);
             for (int i = 0; i < _deferredRewardSkips.Count; i++)
             {
                 if (ReferenceEquals(_deferredRewardSkips[i].RewardRef, rewardRef))
@@ -664,7 +766,7 @@ public sealed class FitTracker
     {
         lock (_lock)
         {
-            _pendingProceed = MakeStagedStep(null, null, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial);
+            _pendingProceed = MakeStagedStep(++_seq, null, null, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial);
         }
     }
 
@@ -905,6 +1007,7 @@ public sealed class FitTracker
                 string key = NextKeyLocked(domain, kindCode, floor);
                 EnqueuePendingReplyLocked(new PendingReplyEntry
                 {
+                    Seq = ++_seq,
                     Key = key,
                     Serial = replySerial,
                     Domain = domain,
@@ -929,7 +1032,7 @@ public sealed class FitTracker
         lock (_lock)
         {
             string key = NextKeyLocked(domain, kindCode, floor);
-            PutEntryLocked(key, domain, score, weight, floor, kindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb);
+            PutEntryLocked(key, domain, score, weight, floor, kindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb, ++_seq);
         }
         return true;
     }
@@ -988,6 +1091,7 @@ public sealed class FitTracker
                 {
                     session = new CardSelectSession
                     {
+                        Seq = ++_seq,
                         Token = promptToken,
                         Domain = domain,
                         Floor = floor,
@@ -995,6 +1099,10 @@ public sealed class FitTracker
                         Key = NextKeyLocked(domain, nameof(DecisionKind.CardSelect), floor),
                     };
                     _cardSelect = session;
+                }
+                else
+                {
+                    session.Seq = ++_seq;
                 }
                 if (byAi)
                 {
@@ -1075,6 +1183,7 @@ public sealed class FitTracker
                         string key = NextKeyLocked(domain, nameof(DecisionKind.CardSelect), floor);
                         EnqueuePendingReplyLocked(new PendingReplyEntry
                         {
+                            Seq = ++_seq,
                             Key = key,
                             Serial = step.ReplySerial,
                             Domain = domain,
@@ -1090,11 +1199,13 @@ public sealed class FitTracker
                     {
                         double weight = ApplyStrategicWeight(domain, nameof(DecisionKind.CardSelect), step.Weight);
                         string key = NextKeyLocked(domain, nameof(DecisionKind.CardSelect), floor);
-                        PutEntryLocked(key, domain, step.Score, weight, floor, kindLabel, step.ChosenLabel, step.ChosenProb, step.TopLabel, step.TopProb);
+                        PutEntryLocked(key, domain, step.Score, weight, floor, kindLabel, step.ChosenLabel, step.ChosenProb, step.TopLabel, step.TopProb, ++_seq);
                     }
                 }
                 return;
             }
+
+            session.Seq = ++_seq;
 
             if (finalFallbackLabels != null && finalFallbackLabels.Count > 0)
             {
@@ -1191,6 +1302,7 @@ public sealed class FitTracker
             {
                 SyncNetPicks(session, finalCards, Verb.ConfirmSelection, null);
             }
+            session.Seq = ++_seq;
             CommitCardSelectLocked(session);
         }
     }
@@ -1405,7 +1517,8 @@ public sealed class FitTracker
             outChosenLabel,
             outChosenProb,
             outTopLabel,
-            outTopProb);
+            outTopProb,
+            session.Seq > 0 ? session.Seq : ++_seq);
     }
 
     /// <summary>Direct entry insertion (primarily for unit tests or custom synthetic recordings).</summary>
@@ -1429,7 +1542,7 @@ public sealed class FitTracker
         double weight = MinWeight + (1.0 - MinWeight) * (1.0 - h);
         lock (_lock)
         {
-            PutEntryLocked(key, domain, score, weight, floor, kind, chosenLabel, chosenProb, topLabel, topProb);
+            PutEntryLocked(key, domain, score, weight, floor, kind, chosenLabel, chosenProb, topLabel, topProb, ++_seq);
         }
     }
 
@@ -1455,10 +1568,12 @@ public sealed class FitTracker
         string chosenLabel,
         double chosenProb,
         string topLabel,
-        double topProb)
+        double topProb,
+        long seq)
     {
         Entry entry = new Entry
         {
+            Seq = seq,
             Domain = domain,
             Score = double.IsFinite(score) ? Math.Clamp(score, 0.0, 1.0) : 0.0,
             Weight = double.IsFinite(weight) ? Math.Clamp(weight, MinWeight, MaxWeight) : MinWeight,
@@ -1535,7 +1650,7 @@ public sealed class FitTracker
                     CanonicalOption chosen = frame.Options[canonIdx];
                     double score = Math.Clamp(chosen.Prob / frame.TopProb, 0.0, 1.0);
                     double weight = ApplyStrategicWeight(pending.Domain, pending.KindCode, frame.Weight);
-                    PutEntryLocked(pending.Key, pending.Domain, score, weight, pending.Floor, pending.KindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb);
+                    PutEntryLocked(pending.Key, pending.Domain, score, weight, pending.Floor, pending.KindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb, pending.Seq > 0 ? pending.Seq : ++_seq);
                     changed = true;
                 }
             }
@@ -1738,12 +1853,12 @@ public sealed class FitTracker
         return false;
     }
 
-    private void PruneAtOrAboveFloorLocked(int floor)
+    private void PruneAfterSeqLocked(long watermarkSeq, int floor)
     {
         List<string>? dead = null;
         foreach (KeyValuePair<string, Entry> kv in _entries)
         {
-            if (kv.Value.Floor >= floor)
+            if (kv.Value.Seq > watermarkSeq || kv.Value.Floor > floor)
             {
                 (dead ??= new List<string>()).Add(kv.Key);
             }
@@ -1759,7 +1874,7 @@ public sealed class FitTracker
         List<long>? deadPending = null;
         foreach (KeyValuePair<long, PendingReplyEntry> kv in _pendingReplies)
         {
-            if (kv.Value.Floor >= floor)
+            if (kv.Value.Seq > watermarkSeq || kv.Value.Floor > floor)
             {
                 (deadPending ??= new List<long>()).Add(kv.Key);
             }
@@ -1773,15 +1888,111 @@ public sealed class FitTracker
         }
         for (int i = _pendingCardSelectCommits.Count - 1; i >= 0; i--)
         {
-            if (_pendingCardSelectCommits[i].Floor >= floor)
+            if (_pendingCardSelectCommits[i].Seq > watermarkSeq || _pendingCardSelectCommits[i].Floor > floor)
             {
                 _pendingCardSelectCommits.RemoveAt(i);
+            }
+        }
+        List<SaveCheckpointKey>? deadCps = null;
+        foreach (KeyValuePair<SaveCheckpointKey, SaveCheckpoint> kv in _checkpoints)
+        {
+            if (kv.Value.Seq > watermarkSeq || kv.Value.Floor > floor)
+            {
+                (deadCps ??= new List<SaveCheckpointKey>()).Add(kv.Key);
+            }
+        }
+        if (deadCps != null)
+        {
+            for (int i = 0; i < deadCps.Count; i++)
+            {
+                _checkpoints.Remove(deadCps[i]);
             }
         }
         List<int>? deadFloors = null;
         foreach (int f in _floorSeq.Keys)
         {
-            if (f >= floor)
+            if (f > floor)
+            {
+                (deadFloors ??= new List<int>()).Add(f);
+            }
+        }
+        if (deadFloors != null)
+        {
+            for (int i = 0; i < deadFloors.Count; i++)
+            {
+                _floorSeq.Remove(deadFloors[i]);
+            }
+        }
+        if (_seq > watermarkSeq)
+        {
+            _seq = watermarkSeq;
+        }
+    }
+
+    private void PruneAtOrAboveFloorLocked(int floor, bool preserveCombatAtFloor = false)
+    {
+        bool ShouldPrune(int entryFloor, FitDomain domain) =>
+            preserveCombatAtFloor
+                ? (entryFloor > floor || (entryFloor == floor && domain != FitDomain.Combat))
+                : entryFloor >= floor;
+
+        List<string>? dead = null;
+        foreach (KeyValuePair<string, Entry> kv in _entries)
+        {
+            if (ShouldPrune(kv.Value.Floor, kv.Value.Domain))
+            {
+                (dead ??= new List<string>()).Add(kv.Key);
+            }
+        }
+        if (dead != null)
+        {
+            for (int i = 0; i < dead.Count; i++)
+            {
+                _entries.Remove(dead[i]);
+                _order.Remove(dead[i]);
+            }
+        }
+        List<long>? deadPending = null;
+        foreach (KeyValuePair<long, PendingReplyEntry> kv in _pendingReplies)
+        {
+            if (ShouldPrune(kv.Value.Floor, kv.Value.Domain))
+            {
+                (deadPending ??= new List<long>()).Add(kv.Key);
+            }
+        }
+        if (deadPending != null)
+        {
+            for (int i = 0; i < deadPending.Count; i++)
+            {
+                _pendingReplies.Remove(deadPending[i]);
+            }
+        }
+        for (int i = _pendingCardSelectCommits.Count - 1; i >= 0; i--)
+        {
+            if (ShouldPrune(_pendingCardSelectCommits[i].Floor, _pendingCardSelectCommits[i].Domain))
+            {
+                _pendingCardSelectCommits.RemoveAt(i);
+            }
+        }
+        List<SaveCheckpointKey>? deadCps = null;
+        foreach (KeyValuePair<SaveCheckpointKey, SaveCheckpoint> kv in _checkpoints)
+        {
+            if (preserveCombatAtFloor ? kv.Value.Floor > floor : kv.Value.Floor >= floor)
+            {
+                (deadCps ??= new List<SaveCheckpointKey>()).Add(kv.Key);
+            }
+        }
+        if (deadCps != null)
+        {
+            for (int i = 0; i < deadCps.Count; i++)
+            {
+                _checkpoints.Remove(deadCps[i]);
+            }
+        }
+        List<int>? deadFloors = null;
+        foreach (int f in _floorSeq.Keys)
+        {
+            if (preserveCombatAtFloor ? f > floor : f >= floor)
             {
                 (deadFloors ??= new List<int>()).Add(f);
             }
@@ -1803,6 +2014,8 @@ public sealed class FitTracker
         _pendingReplies.Clear();
         _pendingReplyOrder.Clear();
         _pendingCardSelectCommits.Clear();
+        _checkpoints.Clear();
+        _seq = 0;
         _cardSelect = null;
         _pendingParent = null;
         _pendingProceed = null;
