@@ -16,15 +16,19 @@ public sealed class Request
     public JsonObject Header = new JsonObject();
     public byte[] Frame = Array.Empty<byte>();
     public long Serial;
+    public bool IsPeek;
 }
 
 /// <summary>
 /// Asynchronous TCP client for advisor_server.py, owned by one background thread so the game's main thread
-/// never blocks on network I/O. New requests supersede unsent older ones; dropped or refused connections
-/// retry automatically and increment <see cref="ConnectGeneration"/> on every fresh handshake.
+/// never blocks on network I/O. Non-peek Ask requests are queued FIFO so fast bursts never lose state transitions
+/// or server history sync, while peek requests stay latest-only. All replies are buffered by serial.
 /// </summary>
 public sealed class AdvisorClient : IDisposable
 {
+    private const int MaxAskQueue = 24;
+    private const int MaxReplyQueue = 64;
+
     private readonly string _host;
     private int _port;
     private readonly Thread _thread;
@@ -33,9 +37,9 @@ public sealed class AdvisorClient : IDisposable
     private readonly AutoResetEvent _reconnectWake = new AutoResetEvent(false);
     private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
     private TcpClient? _activeTcp;
-    private Request? _pending;
-    private JsonObject? _reply;
-    private long _replySerial;
+    private readonly Queue<Request> _askQueue = new Queue<Request>(16);
+    private Request? _pendingPeek;
+    private readonly Queue<(long Serial, JsonObject Reply)> _replies = new Queue<(long, JsonObject)>(16);
     private readonly Queue<Request> _controlQueue = new Queue<Request>();
     private readonly Queue<(long Serial, JsonObject Reply)> _controlReplies = new Queue<(long, JsonObject)>();
     private volatile JsonObject? _hello;
@@ -44,6 +48,7 @@ public sealed class AdvisorClient : IDisposable
     private int _disposed;
 
     public volatile bool Connected;
+    public volatile bool PreciseQueueMode;
     public int Port => Volatile.Read(ref _port);
     public int ConnectGeneration => Volatile.Read(ref _connectGeneration);
     public volatile string Status = "";
@@ -61,12 +66,53 @@ public sealed class AdvisorClient : IDisposable
         _thread.Start();
     }
 
+    public void SetPreciseQueueMode(bool enabled)
+    {
+        PreciseQueueMode = enabled;
+        if (!enabled)
+        {
+            lock (_lock)
+            {
+                if (_askQueue.Count > 0)
+                {
+                    Request? last = null;
+                    while (_askQueue.Count > 0)
+                    {
+                        last = _askQueue.Dequeue();
+                    }
+                    if (_pendingPeek == null && last != null)
+                    {
+                        _pendingPeek = last;
+                    }
+                }
+            }
+        }
+    }
+
     public void Post(Request r)
     {
         if (_stop) return;
+        bool precise = PreciseQueueMode;
         lock (_lock)
         {
-            _pending = r;
+            if (!precise)
+            {
+                _askQueue.Clear();
+                _pendingPeek = r;
+            }
+            else if (r.IsPeek)
+            {
+                _pendingPeek = r;
+            }
+            else
+            {
+                _pendingPeek = null;
+                while (_askQueue.Count >= MaxAskQueue)
+                {
+                    _askQueue.Dequeue();
+                }
+                _askQueue.Enqueue(r);
+            }
         }
         try { _wake.Set(); } catch (ObjectDisposedException) { }
     }
@@ -107,15 +153,19 @@ public sealed class AdvisorClient : IDisposable
         try { _reconnectWake.Set(); } catch (ObjectDisposedException) { }
     }
 
-    /// <summary>The newest reply not taken yet, with the serial of its request.</summary>
+    /// <summary>Dequeues the next buffered inference reply with the serial of its request, or null when empty.</summary>
     public JsonObject? TakeReply(out long serial)
     {
         lock (_lock)
         {
-            JsonObject? r = _reply;
-            serial = _replySerial;
-            _reply = null;
-            return r;
+            if (_replies.Count == 0)
+            {
+                serial = 0;
+                return null;
+            }
+            var item = _replies.Dequeue();
+            serial = item.Serial;
+            return item.Reply;
         }
     }
 
@@ -179,8 +229,9 @@ public sealed class AdvisorClient : IDisposable
                     // applies Hello's reset_flags and re-syncs saved model selection cleanly.
                     lock (_lock)
                     {
-                        _pending = null;
-                        _reply = null;
+                        _askQueue.Clear();
+                        _pendingPeek = null;
+                        _replies.Clear();
                         _controlQueue.Clear();
                         _controlReplies.Clear();
                     }
@@ -203,15 +254,20 @@ public sealed class AdvisorClient : IDisposable
                                 r = _controlQueue.Dequeue();
                                 isControl = true;
                             }
-                            else if (_pending != null)
+                            else if (_askQueue.Count > 0)
                             {
-                                r = _pending;
-                                _pending = null;
+                                r = _askQueue.Dequeue();
+                            }
+                            else if (_pendingPeek != null)
+                            {
+                                r = _pendingPeek;
+                                _pendingPeek = null;
                             }
                         }
                         if (r == null)
                         {
-                            if (tcp.Client.Poll(0, SelectMode.SelectRead) && tcp.Client.Available == 0)
+                            Socket? sock = tcp.Client;
+                            if (sock == null || (sock.Poll(0, SelectMode.SelectRead) && sock.Available == 0))
                             {
                                 throw new IOException("server closed idle connection");
                             }
@@ -227,8 +283,11 @@ public sealed class AdvisorClient : IDisposable
                             }
                             else
                             {
-                                _reply = reply;
-                                _replySerial = r.Serial;
+                                while (_replies.Count >= MaxReplyQueue)
+                                {
+                                    _replies.Dequeue();
+                                }
+                                _replies.Enqueue((r.Serial, reply));
                             }
                         }
                     }

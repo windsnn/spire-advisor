@@ -135,6 +135,10 @@ public sealed class Config
     // Split fit rate on HUD: show separate Combat (tactics) and Macro (deckbuilding/pathing) fit metrics.
     [JsonPropertyName("show_detailed_fit")] public bool ShowDetailedFit { get; set; } = false;
 
+    // Exact burst/in-flight fit capture (instant pre-input/action capture + FIFO Ask queue + async pending reply scoring).
+    // Defaults to ON on desktop (PC/macOS/Linux) and OFF on Android mobile to avoid inference backlog on slower CPUs.
+    [JsonPropertyName("precise_fit_capture")] public bool PreciseFitCapture { get; set; } = !OperatingSystem.IsAndroid();
+
     private static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true };
 
     public static string NormalizeLanguage(string? lang)
@@ -325,6 +329,7 @@ public sealed class Config
         ShowCombatHpLoss = d.ShowCombatHpLoss;
         ShowFitRate = d.ShowFitRate;
         ShowDetailedFit = d.ShowDetailedFit;
+        PreciseFitCapture = d.PreciseFitCapture;
         AutoplayAutoRestart = d.AutoplayAutoRestart;
         AutoplayMode = d.AutoplayMode;
         AutoplayGameMode = d.AutoplayGameMode;

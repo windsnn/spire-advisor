@@ -119,6 +119,11 @@ public sealed class FitTracker
 
     private sealed class CardSelectStep
     {
+        public bool IsPending;
+        public long ReplySerial;
+        public int ChosenRow;
+        public IReadOnlyList<LegalAction>? Actions;
+        public IReadOnlyList<string>? Labels;
         public double Score;
         public double Weight;
         public string ChosenLabel = "";
@@ -157,19 +162,37 @@ public sealed class FitTracker
         public string KindLabel = "";
         public string KindCode = "";
         public int ChosenRow;
+        public long ReplySerial;
         public JsonObject? Reply;
+        public IReadOnlyList<LegalAction> Actions = Array.Empty<LegalAction>();
+        public IReadOnlyList<string> Labels = Array.Empty<string>();
+    }
+
+    private sealed class PendingReplyEntry
+    {
+        public string Key = "";
+        public long Serial;
+        public FitDomain Domain;
+        public int Floor;
+        public string KindLabel = "";
+        public string KindCode = "";
+        public int ChosenRow;
         public IReadOnlyList<LegalAction> Actions = Array.Empty<LegalAction>();
         public IReadOnlyList<string> Labels = Array.Empty<string>();
     }
 
     private const int MaxWorst = 3;
     private const int MaxEntries = 4096;
+    private const int MaxPendingReplies = 64;
     private const double MinWeight = 0.15;
     private const double MaxWeight = 2.0;
 
     private readonly Dictionary<string, Entry> _entries = new Dictionary<string, Entry>(StringComparer.Ordinal);
     private readonly List<string> _order = new List<string>(128);
     private readonly Dictionary<int, int> _floorSeq = new Dictionary<int, int>();
+    private readonly Dictionary<long, PendingReplyEntry> _pendingReplies = new Dictionary<long, PendingReplyEntry>();
+    private readonly Queue<long> _pendingReplyOrder = new Queue<long>(16);
+    private readonly List<CardSelectSession> _pendingCardSelectCommits = new List<CardSelectSession>(4);
     private readonly object _lock = new object();
 
     private object? _lastRunToken;
@@ -468,11 +491,12 @@ public sealed class FitTracker
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
         IReadOnlyList<string> labels,
-        object? rewardRef = null)
+        object? rewardRef = null,
+        long replySerial = 0)
     {
         lock (_lock)
         {
-            _pendingParent = MakeStagedStep(promptToken, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels);
+            _pendingParent = MakeStagedStep(promptToken, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial);
         }
     }
 
@@ -486,7 +510,8 @@ public sealed class FitTracker
         int chosenRow,
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
-        IReadOnlyList<string> labels)
+        IReadOnlyList<string> labels,
+        long replySerial)
     {
         return new StagedStep
         {
@@ -497,6 +522,7 @@ public sealed class FitTracker
             KindLabel = kindLabel,
             KindCode = kindCode,
             ChosenRow = chosenRow,
+            ReplySerial = reply == null ? replySerial : 0,
             Reply = reply,
             Actions = new List<LegalAction>(actions),
             Labels = new List<string>(labels),
@@ -507,6 +533,26 @@ public sealed class FitTracker
     {
         if (step.ChosenRow < 0)
         {
+            return;
+        }
+        if (step.Reply == null)
+        {
+            if (step.ReplySerial > 0)
+            {
+                string pendingKey = NextKeyLocked(step.Domain, step.KindCode, step.Floor);
+                EnqueuePendingReplyLocked(new PendingReplyEntry
+                {
+                    Key = pendingKey,
+                    Serial = step.ReplySerial,
+                    Domain = step.Domain,
+                    Floor = step.Floor,
+                    KindLabel = step.KindLabel,
+                    KindCode = step.KindCode,
+                    ChosenRow = step.ChosenRow,
+                    Actions = step.Actions,
+                    Labels = step.Labels,
+                });
+            }
             return;
         }
         CanonicalFrame frame = BuildCanonicalFrame(step.Reply, step.Actions, step.Labels);
@@ -558,11 +604,12 @@ public sealed class FitTracker
         int chosenRow,
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
-        IReadOnlyList<string> labels)
+        IReadOnlyList<string> labels,
+        long replySerial = 0)
     {
         lock (_lock)
         {
-            StagedStep step = MakeStagedStep(null, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels);
+            StagedStep step = MakeStagedStep(null, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial);
             for (int i = 0; i < _deferredRewardSkips.Count; i++)
             {
                 if (ReferenceEquals(_deferredRewardSkips[i].RewardRef, rewardRef))
@@ -604,11 +651,12 @@ public sealed class FitTracker
         int chosenRow,
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
-        IReadOnlyList<string> labels)
+        IReadOnlyList<string> labels,
+        long replySerial = 0)
     {
         lock (_lock)
         {
-            _pendingProceed = MakeStagedStep(null, null, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels);
+            _pendingProceed = MakeStagedStep(null, null, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial);
         }
     }
 
@@ -820,6 +868,8 @@ public sealed class FitTracker
 
     /// <summary>
     /// Scores any single-step decision (all combat actions and all non-CardSelect macro actions, as well as instant single-pick CardSelects).
+    /// When <paramref name="reply"/> is null because inference is still in flight, reserves a chronological slot keyed by
+    /// <paramref name="replySerial"/> so <see cref="ResolvePendingReply"/> scores it as soon as the reply arrives.
     /// </summary>
     public bool RecordStep(
         FitDomain domain,
@@ -829,11 +879,36 @@ public sealed class FitTracker
         int chosenRow,
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
-        IReadOnlyList<string> labels)
+        IReadOnlyList<string> labels,
+        long replySerial = 0)
     {
-        if (chosenRow < 0)
+        if (chosenRow < 0 || chosenRow >= actions.Count)
         {
             return false;
+        }
+        if (reply == null)
+        {
+            if (replySerial <= 0)
+            {
+                return false;
+            }
+            lock (_lock)
+            {
+                string key = NextKeyLocked(domain, kindCode, floor);
+                EnqueuePendingReplyLocked(new PendingReplyEntry
+                {
+                    Key = key,
+                    Serial = replySerial,
+                    Domain = domain,
+                    Floor = floor,
+                    KindLabel = kindLabel,
+                    KindCode = kindCode,
+                    ChosenRow = chosenRow,
+                    Actions = new List<LegalAction>(actions),
+                    Labels = new List<string>(labels),
+                });
+            }
+            return true;
         }
         CanonicalFrame frame = BuildCanonicalFrame(reply, actions, labels);
         if (!frame.IsDecision || !frame.RowToCanonical.TryGetValue(chosenRow, out int canonIdx))
@@ -883,7 +958,8 @@ public sealed class FitTracker
         IReadOnlyList<string> labels,
         IReadOnlyList<int>? finalOrdinals = null,
         IReadOnlyList<string>? finalFallbackLabels = null,
-        IReadOnlyList<object>? pickedAfterCards = null)
+        IReadOnlyList<object>? pickedAfterCards = null,
+        long replySerial = 0)
     {
         _ = optionCounts;
         lock (_lock)
@@ -896,7 +972,7 @@ public sealed class FitTracker
             }
 
             Verb chosenVerb = chosenRow >= 0 && chosenRow < actions.Count ? actions[chosenRow].Verb : (Verb)(-1);
-            CardSelectStep? step = TryBuildCardSelectStep(chosenRow, pickedBeforeCount, reply, actions, labels);
+            CardSelectStep? step = TryBuildCardSelectStep(chosenRow, pickedBeforeCount, reply, actions, labels, replySerial);
 
             if (promptIsOpen)
             {
@@ -986,9 +1062,28 @@ public sealed class FitTracker
                 // Instant single-click selection prompt (e.g. ChooseACard / HandUpgrade, or single-step Skip/Cancel).
                 if (step != null)
                 {
-                    double weight = ApplyStrategicWeight(domain, nameof(DecisionKind.CardSelect), step.Weight);
-                    string key = NextKeyLocked(domain, nameof(DecisionKind.CardSelect), floor);
-                    PutEntryLocked(key, domain, step.Score, weight, floor, kindLabel, step.ChosenLabel, step.ChosenProb, step.TopLabel, step.TopProb);
+                    if (step.IsPending)
+                    {
+                        string key = NextKeyLocked(domain, nameof(DecisionKind.CardSelect), floor);
+                        EnqueuePendingReplyLocked(new PendingReplyEntry
+                        {
+                            Key = key,
+                            Serial = step.ReplySerial,
+                            Domain = domain,
+                            Floor = floor,
+                            KindLabel = kindLabel,
+                            KindCode = nameof(DecisionKind.CardSelect),
+                            ChosenRow = step.ChosenRow,
+                            Actions = step.Actions!,
+                            Labels = step.Labels!,
+                        });
+                    }
+                    else
+                    {
+                        double weight = ApplyStrategicWeight(domain, nameof(DecisionKind.CardSelect), step.Weight);
+                        string key = NextKeyLocked(domain, nameof(DecisionKind.CardSelect), floor);
+                        PutEntryLocked(key, domain, step.Score, weight, floor, kindLabel, step.ChosenLabel, step.ChosenProb, step.TopLabel, step.TopProb);
+                    }
                 }
                 return;
             }
@@ -1097,11 +1192,28 @@ public sealed class FitTracker
         int pickedBeforeCount,
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
-        IReadOnlyList<string> labels)
+        IReadOnlyList<string> labels,
+        long replySerial = 0)
     {
-        if (chosenRow < 0 || chosenRow >= actions.Count || reply == null)
+        if (chosenRow < 0 || chosenRow >= actions.Count)
         {
             return null;
+        }
+        if (reply == null)
+        {
+            if (replySerial <= 0)
+            {
+                return null;
+            }
+            return new CardSelectStep
+            {
+                IsPending = true,
+                ReplySerial = replySerial,
+                ChosenRow = chosenRow,
+                Actions = new List<LegalAction>(actions),
+                Labels = new List<string>(labels),
+                PickedCountBefore = pickedBeforeCount,
+            };
         }
         CanonicalFrame frame = BuildCanonicalFrame(reply, actions, labels);
         if (!frame.IsDecision || !frame.RowToCanonical.TryGetValue(chosenRow, out int canonIdx))
@@ -1184,16 +1296,29 @@ public sealed class FitTracker
 
     private void CommitCardSelectLocked(CardSelectSession session)
     {
+        if (SessionHasPendingStepsLocked(session))
+        {
+            if (!_pendingCardSelectCommits.Contains(session))
+            {
+                if (_pendingCardSelectCommits.Count >= 32)
+                {
+                    _pendingCardSelectCommits.RemoveAt(0);
+                }
+                _pendingCardSelectCommits.Add(session);
+            }
+            return;
+        }
+
         List<CardSelectStep> steps = new List<CardSelectStep>(session.NetPicks.Count + 1);
         for (int i = 0; i < session.NetPicks.Count; i++)
         {
             CardSelectStep? s = session.NetPicks[i].Step;
-            if (s != null)
+            if (s != null && !s.IsPending && s.Weight > 0.0)
             {
                 steps.Add(s);
             }
         }
-        if (session.TerminalStep != null)
+        if (session.TerminalStep != null && !session.TerminalStep.IsPending && session.TerminalStep.Weight > 0.0)
         {
             steps.Add(session.TerminalStep);
         }
@@ -1349,11 +1474,255 @@ public sealed class FitTracker
         _entries[key] = entry;
     }
 
+    /// <summary>
+    /// Attaches an arrived inference reply to any staged, pending single-step, or CardSelect decision recorded while
+    /// inference was still in flight. Returns true when at least one scored entry was updated.
+    /// </summary>
+    public bool ResolvePendingReply(long serial, JsonObject reply)
+    {
+        if (serial <= 0 || reply == null)
+        {
+            return false;
+        }
+        bool changed = false;
+        lock (_lock)
+        {
+            if (_pendingParent != null && _pendingParent.Reply == null && _pendingParent.ReplySerial == serial)
+            {
+                _pendingParent.Reply = reply;
+            }
+            if (_pendingProceed != null && _pendingProceed.Reply == null && _pendingProceed.ReplySerial == serial)
+            {
+                _pendingProceed.Reply = reply;
+            }
+            for (int i = 0; i < _deferredRewardSkips.Count; i++)
+            {
+                if (_deferredRewardSkips[i].Reply == null && _deferredRewardSkips[i].ReplySerial == serial)
+                {
+                    _deferredRewardSkips[i].Reply = reply;
+                }
+            }
+
+            if (_cardSelect != null)
+            {
+                ResolveSessionStepsLocked(_cardSelect, serial, reply);
+            }
+            for (int i = _pendingCardSelectCommits.Count - 1; i >= 0; i--)
+            {
+                CardSelectSession s = _pendingCardSelectCommits[i];
+                ResolveSessionStepsLocked(s, serial, reply);
+                if (!SessionHasPendingStepsLocked(s))
+                {
+                    _pendingCardSelectCommits.RemoveAt(i);
+                    CommitCardSelectLocked(s);
+                    changed = true;
+                }
+            }
+
+            if (_pendingReplies.Remove(serial, out PendingReplyEntry? pending))
+            {
+                CanonicalFrame frame = BuildCanonicalFrame(reply, pending.Actions, pending.Labels);
+                if (frame.IsDecision && frame.RowToCanonical.TryGetValue(pending.ChosenRow, out int canonIdx))
+                {
+                    CanonicalOption chosen = frame.Options[canonIdx];
+                    double score = Math.Clamp(chosen.Prob / frame.TopProb, 0.0, 1.0);
+                    double weight = ApplyStrategicWeight(pending.Domain, pending.KindCode, frame.Weight);
+                    PutEntryLocked(pending.Key, pending.Domain, score, weight, pending.Floor, pending.KindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    public bool DropPendingReply(long serial)
+    {
+        if (serial <= 0)
+        {
+            return false;
+        }
+        bool changed = false;
+        lock (_lock)
+        {
+            _pendingReplies.Remove(serial);
+            if (_pendingParent != null && _pendingParent.ReplySerial == serial) _pendingParent.ReplySerial = 0;
+            if (_pendingProceed != null && _pendingProceed.ReplySerial == serial) _pendingProceed.ReplySerial = 0;
+            for (int i = 0; i < _deferredRewardSkips.Count; i++)
+            {
+                if (_deferredRewardSkips[i].ReplySerial == serial) _deferredRewardSkips[i].ReplySerial = 0;
+            }
+            if (_cardSelect != null)
+            {
+                DropSessionPendingSerialLocked(_cardSelect, serial);
+            }
+            for (int i = _pendingCardSelectCommits.Count - 1; i >= 0; i--)
+            {
+                CardSelectSession s = _pendingCardSelectCommits[i];
+                DropSessionPendingSerialLocked(s, serial);
+                if (!SessionHasPendingStepsLocked(s))
+                {
+                    _pendingCardSelectCommits.RemoveAt(i);
+                    CommitCardSelectLocked(s);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    /// <summary>
+    /// Cleans up pending reply placeholders whose requests were dropped across a client reconnect, committing any
+    /// CardSelect sessions that already have resolved steps.
+    /// </summary>
+    public void FlushAbandonedPendingReplies()
+    {
+        lock (_lock)
+        {
+            _pendingReplies.Clear();
+            _pendingReplyOrder.Clear();
+            if (_pendingParent != null && _pendingParent.Reply == null) _pendingParent.ReplySerial = 0;
+            if (_pendingProceed != null && _pendingProceed.Reply == null) _pendingProceed.ReplySerial = 0;
+            for (int i = 0; i < _deferredRewardSkips.Count; i++)
+            {
+                if (_deferredRewardSkips[i].Reply == null) _deferredRewardSkips[i].ReplySerial = 0;
+            }
+            if (_cardSelect != null)
+            {
+                DropAllSessionPendingLocked(_cardSelect);
+            }
+            for (int i = _pendingCardSelectCommits.Count - 1; i >= 0; i--)
+            {
+                CardSelectSession s = _pendingCardSelectCommits[i];
+                _pendingCardSelectCommits.RemoveAt(i);
+                DropAllSessionPendingLocked(s);
+                CommitCardSelectLocked(s);
+            }
+        }
+    }
+
+    private void EnqueuePendingReplyLocked(PendingReplyEntry entry)
+    {
+        while (_pendingReplies.Count >= MaxPendingReplies && _pendingReplyOrder.Count > 0)
+        {
+            long old = _pendingReplyOrder.Dequeue();
+            _pendingReplies.Remove(old);
+        }
+        _pendingReplies[entry.Serial] = entry;
+        _pendingReplyOrder.Enqueue(entry.Serial);
+    }
+
+    private static bool SessionHasPendingStepsLocked(CardSelectSession session)
+    {
+        for (int i = 0; i < session.NetPicks.Count; i++)
+        {
+            if (session.NetPicks[i].Step?.IsPending == true) return true;
+        }
+        return session.TerminalStep?.IsPending == true;
+    }
+
+    private static void ResolveSessionStepsLocked(CardSelectSession session, long serial, JsonObject reply)
+    {
+        for (int i = 0; i < session.NetPicks.Count; i++)
+        {
+            CardSelectStep? s = session.NetPicks[i].Step;
+            if (s != null && s.IsPending && s.ReplySerial == serial)
+            {
+                ApplyReplyToCardSelectStepLocked(s, reply);
+            }
+        }
+        if (session.TerminalStep != null && session.TerminalStep.IsPending && session.TerminalStep.ReplySerial == serial)
+        {
+            ApplyReplyToCardSelectStepLocked(session.TerminalStep, reply);
+        }
+    }
+
+    private static void ApplyReplyToCardSelectStepLocked(CardSelectStep step, JsonObject reply)
+    {
+        step.IsPending = false;
+        if (step.Actions == null || step.Labels == null)
+        {
+            step.Weight = 0.0;
+            return;
+        }
+        CardSelectStep? resolved = TryBuildCardSelectStep(step.ChosenRow, step.PickedCountBefore, reply, step.Actions, step.Labels);
+        step.Actions = null;
+        step.Labels = null;
+        if (resolved == null)
+        {
+            step.Weight = 0.0;
+            return;
+        }
+        step.Score = resolved.Score;
+        step.Weight = resolved.Weight;
+        step.ChosenLabel = resolved.ChosenLabel;
+        step.ChosenProb = resolved.ChosenProb;
+        step.TopLabel = resolved.TopLabel;
+        step.TopProb = resolved.TopProb;
+    }
+
+    private static void DropSessionPendingSerialLocked(CardSelectSession session, long serial)
+    {
+        for (int i = 0; i < session.NetPicks.Count; i++)
+        {
+            CardSelectStep? s = session.NetPicks[i].Step;
+            if (s != null && s.IsPending && s.ReplySerial == serial)
+            {
+                s.IsPending = false;
+                s.Weight = 0.0;
+                s.Actions = null;
+                s.Labels = null;
+            }
+        }
+        if (session.TerminalStep != null && session.TerminalStep.IsPending && session.TerminalStep.ReplySerial == serial)
+        {
+            session.TerminalStep.IsPending = false;
+            session.TerminalStep.Weight = 0.0;
+            session.TerminalStep.Actions = null;
+            session.TerminalStep.Labels = null;
+        }
+    }
+
+    private static void DropAllSessionPendingLocked(CardSelectSession session)
+    {
+        for (int i = 0; i < session.NetPicks.Count; i++)
+        {
+            CardSelectStep? s = session.NetPicks[i].Step;
+            if (s != null && s.IsPending)
+            {
+                s.IsPending = false;
+                s.Weight = 0.0;
+                s.Actions = null;
+                s.Labels = null;
+            }
+        }
+        if (session.TerminalStep != null && session.TerminalStep.IsPending)
+        {
+            session.TerminalStep.IsPending = false;
+            session.TerminalStep.Weight = 0.0;
+            session.TerminalStep.Actions = null;
+            session.TerminalStep.Labels = null;
+        }
+    }
+
     private bool HasEntriesAtOrAboveFloorLocked(int floor)
     {
         foreach (Entry e in _entries.Values)
         {
             if (e.Floor >= floor)
+            {
+                return true;
+            }
+        }
+        foreach (PendingReplyEntry p in _pendingReplies.Values)
+        {
+            if (p.Floor >= floor)
+            {
+                return true;
+            }
+        }
+        for (int i = 0; i < _pendingCardSelectCommits.Count; i++)
+        {
+            if (_pendingCardSelectCommits[i].Floor >= floor)
             {
                 return true;
             }
@@ -1379,6 +1748,28 @@ public sealed class FitTracker
                 _order.Remove(dead[i]);
             }
         }
+        List<long>? deadPending = null;
+        foreach (KeyValuePair<long, PendingReplyEntry> kv in _pendingReplies)
+        {
+            if (kv.Value.Floor >= floor)
+            {
+                (deadPending ??= new List<long>()).Add(kv.Key);
+            }
+        }
+        if (deadPending != null)
+        {
+            for (int i = 0; i < deadPending.Count; i++)
+            {
+                _pendingReplies.Remove(deadPending[i]);
+            }
+        }
+        for (int i = _pendingCardSelectCommits.Count - 1; i >= 0; i--)
+        {
+            if (_pendingCardSelectCommits[i].Floor >= floor)
+            {
+                _pendingCardSelectCommits.RemoveAt(i);
+            }
+        }
         List<int>? deadFloors = null;
         foreach (int f in _floorSeq.Keys)
         {
@@ -1401,6 +1792,9 @@ public sealed class FitTracker
         _entries.Clear();
         _order.Clear();
         _floorSeq.Clear();
+        _pendingReplies.Clear();
+        _pendingReplyOrder.Clear();
+        _pendingCardSelectCommits.Clear();
         _cardSelect = null;
         _pendingParent = null;
         _pendingProceed = null;

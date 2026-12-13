@@ -45,10 +45,24 @@ public static class InputLog
     public static readonly List<InputEvent> Events = new List<InputEvent>(8);
     public static int PatchCount { get; private set; }
 
+    /// <summary>Fires on the main thread right before a valid local input is appended to <see cref="Events"/>.</summary>
+    public static event Action? BeforeInput;
+
+    /// <summary>Fires on the main thread right after a valid local input is appended to <see cref="Events"/>.</summary>
+    public static event Action? AfterInput;
+
+    /// <summary>Fires right before a queued <see cref="GameAction"/> starts executing on the main thread.</summary>
+    public static event Action<GameAction>? BeforeCombatActionExecute;
+
+    /// <summary>Fires right after <see cref="ActionExecutor.AfterActionFinished"/> completes for an action.</summary>
+    public static event Action<GameAction>? AfterActionFinished;
+
     public static void Install(Harmony h)
     {
         PatchCount = 0;
         Patch(h, typeof(ActionQueueSynchronizer), nameof(ActionQueueSynchronizer.RequestEnqueue), nameof(PreEnqueue));
+        Patch(h, typeof(GameAction), nameof(GameAction.Execute), nameof(PreGameActionExecute));
+        PatchPostfix(h, typeof(ActionExecutor), nameof(ActionExecutor.AfterActionFinished), nameof(PostActionFinished));
         Patch(h, typeof(MapSelectionSynchronizer), nameof(MapSelectionSynchronizer.OnLocalPlayerVotedFor), nameof(PreMapVote));
         Patch(h, typeof(EventSynchronizer), nameof(EventSynchronizer.ChooseLocalOption), nameof(PreEventOption));
         Patch(h, typeof(RestSiteSynchronizer), nameof(RestSiteSynchronizer.ChooseLocalOption), nameof(PreRestOption));
@@ -60,10 +74,6 @@ public static class InputLog
         Patch(h, typeof(RunManager), nameof(RunManager.Proceed), nameof(PreProceed));
         Patch(h, typeof(RunManager), nameof(RunManager.ProceedFromTerminalRewardsScreen), nameof(PreProceed));
         Patch(h, typeof(ActChangeSynchronizer), nameof(ActChangeSynchronizer.SetLocalPlayerReady), nameof(PreProceed));
-        Patch(h, typeof(NCardRewardSelectionScreen), nameof(NCardRewardSelectionScreen.SelectCard), nameof(PreRewardCard));
-        Patch(h, typeof(NCardRewardSelectionScreen), nameof(NCardRewardSelectionScreen.OnAlternateRewardSelected), nameof(PreRewardAlternative));
-        Patch(h, typeof(NChooseABundleSelectionScreen), nameof(NChooseABundleSelectionScreen.ConfirmSelection), nameof(PreBundleConfirm));
-        Patch(h, typeof(NChooseABundleSelectionScreen), nameof(NChooseABundleSelectionScreen.OnSkipButtonReleased), nameof(PreBundleSkip));
         Patch(h, typeof(CrystalSphereMinigame), nameof(CrystalSphereMinigame.CellClicked), nameof(PreCrystalCell));
         Patch(h, typeof(NTreasureRoom), nameof(NTreasureRoom.OnChestButtonReleased), nameof(PreOpenChest));
         Patch(h, typeof(NEventRoom), nameof(NEventRoom.OptionButtonClicked), nameof(PreEventOptionButton));
@@ -90,12 +100,73 @@ public static class InputLog
         }
     }
 
+    private static void PatchPostfix(Harmony h, Type type, string method, string postfix)
+    {
+        try
+        {
+            MethodInfo? target = AccessTools.Method(type, method);
+            if (target == null)
+            {
+                Log.Warn($"InputLog skipped missing target {type.Name}.{method}");
+                return;
+            }
+            h.Patch(target, postfix: new HarmonyMethod(typeof(InputLog).GetMethod(postfix, BindingFlags.NonPublic | BindingFlags.Static)));
+            PatchCount++;
+        }
+        catch (Exception e)
+        {
+            Log.Warn($"InputLog patch {type.Name}.{method} failed: {e.Message}");
+        }
+    }
+
     private static void Add(Verb verb, object? source, object? target = null, int index = -1)
     {
+        try { BeforeInput?.Invoke(); } catch { }
         if (Events.Count < 64)
         {
             Events.Add(new InputEvent { Verb = verb, Source = source, Target = target, Index = index });
         }
+        try { AfterInput?.Invoke(); } catch { }
+    }
+
+    public static bool TryEventFromGameAction(GameAction action, out InputEvent ev)
+    {
+        RunState? run = RunManager.Instance?.DebugOnlyGetState();
+        Player? local = run != null && run.Players.Count == 1 ? run.Players[0] : null;
+        if (local != null && action.OwnerId != local.NetId)
+        {
+            ev = default;
+            return false;
+        }
+        switch (action)
+        {
+            case PlayCardAction pc:
+                Creature? target = pc.Target ?? (pc.TargetId.HasValue ? pc.Player?.Creature?.CombatState?.GetCreature(pc.TargetId) : null);
+                ev = new InputEvent { Verb = Verb.PlayCard, Source = pc.NetCombatCard.ToCardModel(), Target = target, Index = -1 };
+                return true;
+            case UsePotionAction up when up.WasEnqueuedInCombat:
+                ev = new InputEvent { Verb = Verb.UsePotion, Source = up.Player, Target = up.Player.Creature.CombatState?.GetCreature(up.TargetId), Index = (int)up.PotionIndex };
+                return true;
+            case DiscardPotionGameAction dp when dp.WasEnqueuedInCombat:
+                ev = new InputEvent { Verb = Verb.DiscardPotion, Source = dp._player, Target = null, Index = (int)dp._potionSlotIndex };
+                return true;
+            case EndPlayerTurnAction:
+                ev = new InputEvent { Verb = Verb.EndTurn, Source = null, Target = null, Index = -1 };
+                return true;
+            default:
+                ev = default;
+                return false;
+        }
+    }
+
+    private static void PreGameActionExecute(GameAction __instance)
+    {
+        try { BeforeCombatActionExecute?.Invoke(__instance); } catch { }
+    }
+
+    private static void PostActionFinished(GameAction action)
+    {
+        try { AfterActionFinished?.Invoke(action); } catch { }
     }
 
     private static void PreEnqueue(GameAction action)
@@ -103,7 +174,7 @@ public static class InputLog
         switch (action)
         {
             case PlayCardAction pc:
-                Add(Verb.PlayCard, pc.NetCombatCard.ToCardModel(), pc.Target);
+                Add(Verb.PlayCard, pc.NetCombatCard.ToCardModel(), pc.Target ?? (pc.TargetId.HasValue ? pc.Player?.Creature?.CombatState?.GetCreature(pc.TargetId) : null));
                 break;
             case UsePotionAction up:
                 Add(Verb.UsePotion, up.Player, up.Player.Creature.CombatState?.GetCreature(up.TargetId), (int)up.PotionIndex);
@@ -165,21 +236,6 @@ public static class InputLog
     private static void PreRelicSkip() => Add(Verb.Skip, typeof(RelicModel));
 
     private static void PreProceed() => Add(Verb.Proceed, null);
-
-    private static void PreRewardCard(NCardHolder cardHolder) => Add(Verb.PickOfferCard, cardHolder.CardNode?.Model);
-
-    private static void PreRewardAlternative(NCardRewardSelectionScreen __instance, int index) =>
-        Add(Verb.ChooseOption, index < __instance._extraOptions.Count ? __instance._extraOptions[index] : null);
-
-    private static void PreBundleConfirm(NChooseABundleSelectionScreen __instance)
-    {
-        if (__instance._selectedBundle?.Bundle != null)
-        {
-            Add(Verb.ChooseOption, __instance._selectedBundle.Bundle);
-        }
-    }
-
-    private static void PreBundleSkip() => Add(Verb.Skip, null);
 
     private static void PreCrystalCell(CrystalSphereMinigame __instance, CrystalSphereCell clickedCell)
     {
@@ -247,6 +303,14 @@ public static class InputLog
     /// counts as one action (PROCEED reaches more than one entry point) collapse.
     /// </summary>
     public static int Match(List<LegalAction> actions, List<InputEvent> events)
+        => MatchDetailed(actions, events, out _);
+
+    /// <summary>
+    /// Like <see cref="Match"/>, while also outputting <paramref name="firstFitAction"/>: when multiple distinct actions
+    /// occur inside a single scan tick (for example playing a card and immediately ending turn), sequence sync must reset
+    /// to -1 for the server, but the first matched action still genuinely executed from the asked state and can be scored.
+    /// </summary>
+    public static int MatchDetailed(List<LegalAction> actions, List<InputEvent> events, out int firstFitAction)
     {
         int found = -1;
         bool hasProceedAction = actions.Exists(a => a.Verb == Verb.Proceed);
@@ -278,14 +342,17 @@ public static class InputLog
                         continue;
                     }
                 }
+                firstFitAction = found;
                 return -1;
             }
             if (found >= 0 && found != k)
             {
+                firstFitAction = found;
                 return -1;
             }
             found = k;
         }
+        firstFitAction = found;
         return found;
     }
 

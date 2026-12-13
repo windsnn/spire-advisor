@@ -7,6 +7,7 @@ using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Nodes;
@@ -57,6 +58,12 @@ public sealed class ScanResult
     public int AutoIndex = -1;
 
     public CardSelectBuilder? Selection;
+
+    /// <summary>The open card reward screen for the current CardReward decision, used to resolve the final pick from its completion task.</summary>
+    public NCardRewardSelectionScreen? CardRewardScreen;
+
+    /// <summary>The open bundle selection screen for the current Bundle decision, used to resolve the final pick from its completion task.</summary>
+    public NChooseABundleSelectionScreen? BundleScreen;
 
     /// <summary>Auto: a click the real UI needs and the host does not have (it is not counted as a host auto step).</summary>
     public bool UiOnly;
@@ -176,11 +183,13 @@ public sealed class Scanner
         return Context;
     }
 
-    public ScanResult Scan()
+    public ScanResult Scan(GameAction? allowExecutingAction = null)
     {
         ScanResult r = _result;
         r.AutoIndex = -1;
         r.Selection = null;
+        r.CardRewardScreen = null;
+        r.BundleScreen = null;
         r.UiOnly = false;
         r.MapPeek = false;
         r.Note = "";
@@ -265,7 +274,7 @@ public sealed class Scanner
                 return r;
             }
             WinHistory.Fill(run, Counters);
-            built = BuildDecision(rm, run, me, r);
+            built = BuildDecision(rm, run, me, r, allowExecutingAction);
         }
         if (!built)
         {
@@ -314,7 +323,7 @@ public sealed class Scanner
         return !rm.ActionExecutor.IsRunning && rm.ActionExecutor.CurrentlyRunningAction == null && rm.ActionQueueSet.IsEmpty;
     }
 
-    private bool BuildDecision(RunManager rm, RunState run, Player me, ScanResult r)
+    private bool BuildDecision(RunManager rm, RunState run, Player me, ScanResult r, GameAction? allowExecutingAction = null)
     {
         IOverlayScreen? top = NOverlayStack.Instance?.Peek();
 
@@ -361,6 +370,7 @@ public sealed class Scanner
                     return false;
                 }
                 RoomDecisions.Bundle(me, bs._bundles, bs._canSkip, _bundle, _d);
+                r.BundleScreen = bs;
                 return true;
             case NCrystalSphereScreen cs when cs._entity.DivinationCount > 0:
                 if (!Quiet(rm))
@@ -429,7 +439,7 @@ public sealed class Scanner
         CombatManager cm = CombatManager.Instance;
         if (cm.IsInProgress)
         {
-            NotReady why = CombatDecision.Enumerate(cm, rm, me, _combat, _d.Reset(DecisionKind.Combat, null, actingSeat: 0, context: _combat));
+            NotReady why = CombatDecision.Enumerate(cm, rm, me, _combat, _d.Reset(DecisionKind.Combat, null, actingSeat: 0, context: _combat), allowExecutingAction);
             if (why != NotReady.Ready)
             {
                 r.Note = why.ToString();
@@ -581,6 +591,7 @@ public sealed class Scanner
             return false;
         }
         RoomDecisions.CardReward(reward, screen._options, screen._extraOptions, _cardReward, _exposed, _d);
+        r.CardRewardScreen = screen;
         return true;
     }
 

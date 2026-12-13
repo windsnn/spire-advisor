@@ -363,6 +363,14 @@ public sealed class SettingsPanel : IDisposable
             v => { _cfg.ShowDetailedFit = v; NotifyChanged(immediateSave: true); },
             expand: false);
 
+        Button preciseFitBtn = AddTogglePill(toggleFlow, zh ? "精确拟合记录" : "Precise Fit Capture",
+            () => _cfg.PreciseFitCapture,
+            v => { _cfg.PreciseFitCapture = v; NotifyChanged(immediateSave: true); },
+            expand: false);
+        preciseFitBtn.TooltipText = zh
+            ? "开：快打连招/未等回包前同步抓拍中间态并排队补算（电脑默认开）\n关：保持原版固定间隔轮询与最新帧覆写，连打不排队省电流畅（手机默认关）"
+            : "ON: Captures burst inputs & queues in-flight frames for exact fit scoring (default on PC)\nOFF: Classic fixed-interval polling & latest-frame overwrite to avoid backlog (default on mobile)";
+
         // ---- Feature scopes: highlights & takeover can be limited to combat or to everything else ----
         AddScopeRow(body, zh ? "高亮范围" : "Highlight scope",
             () => _cfg.HighlightMode,
@@ -1235,7 +1243,7 @@ public sealed class SettingsPanel : IDisposable
         };
     }
 
-    private void AddTogglePill(Control parent, string label, Func<bool> getter, Action<bool> setter, bool expand = true)
+    private Button AddTogglePill(Control parent, string label, Func<bool> getter, Action<bool> setter, bool expand = true)
     {
         Color accent = Hud.ThemeAccent;
         Color accentDim = Hud.ThemeAccentDim;
@@ -1269,6 +1277,7 @@ public sealed class SettingsPanel : IDisposable
             Sync();
         };
         _refreshers.Add(Sync);
+        return b;
     }
 
     private void AddCycleSelector(

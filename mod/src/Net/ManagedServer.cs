@@ -133,6 +133,7 @@ public sealed class ManagedServer : IDisposable
     public int EffectivePort => Volatile.Read(ref _effectivePort);
     public event Action<int>? EffectivePortChanged;
     public event Action? ServerReady;
+    public Func<bool>? IsClientConnected;
     public string ModelsDir { get; }
     public string BootstrapLogPath { get; }
     public string ServerLogPath { get; }
@@ -373,17 +374,20 @@ public sealed class ManagedServer : IDisposable
         Free,
         AdvisorServer,
         ForeignService,
+        BusyTimeout,
     }
 
-    private static PortProbeResult ProbePort(string host, int port, int timeoutMs = 450)
+    private static PortProbeResult ProbePort(string host, int port, int timeoutMs = 1200)
     {
         if (string.IsNullOrWhiteSpace(host) || port <= 0 || port > 65535) return PortProbeResult.Free;
+        bool connected = false;
         try
         {
             using TcpClient tcp = new TcpClient { NoDelay = true };
             using CancellationTokenSource cts = new CancellationTokenSource(timeoutMs);
             tcp.ConnectAsync(host.Trim(), port, cts.Token).AsTask().GetAwaiter().GetResult();
             if (!tcp.Connected) return PortProbeResult.Free;
+            connected = true;
 
             using NetworkStream s = tcp.GetStream();
             s.ReadTimeout = timeoutMs;
@@ -426,11 +430,15 @@ public sealed class ManagedServer : IDisposable
         }
         catch (SocketException)
         {
-            return PortProbeResult.Free;
+            return connected ? PortProbeResult.BusyTimeout : PortProbeResult.Free;
         }
         catch (OperationCanceledException)
         {
-            return PortProbeResult.Free;
+            return connected ? PortProbeResult.BusyTimeout : PortProbeResult.Free;
+        }
+        catch (IOException ioe) when (connected && ioe.InnerException is SocketException se && se.SocketErrorCode == SocketError.TimedOut)
+        {
+            return PortProbeResult.BusyTimeout;
         }
         catch
         {
@@ -702,9 +710,18 @@ public sealed class ManagedServer : IDisposable
                 // Verify via protocol hello handshake before attaching passively: never mistake WSL/WinNAT or
                 // another local app on the same port for an external SpireAdvisor server.
                 int desiredPort = _cfg.ServerPort is >= 1 and <= 65535 ? _cfg.ServerPort : 47800;
+                PortProbeResult probe = PortProbeResult.Free;
                 if (!IsOwnedRunning)
                 {
-                    PortProbeResult probe = ProbePort(_cfg.ServerHost, desiredPort);
+                    if (_state == ManagedServerState.ExternalRunning
+                        && EffectivePort == desiredPort
+                        && (IsClientConnected?.Invoke() ?? false))
+                    {
+                        // Live AdvisorClient connection already proves the external advisor server is alive.
+                        _wake.WaitOne(15000);
+                        continue;
+                    }
+                    probe = ProbePort(_cfg.ServerHost, desiredPort, timeoutMs: 1200);
                     if (probe == PortProbeResult.AdvisorServer)
                     {
                         SetEffectivePort(desiredPort);
@@ -717,18 +734,18 @@ public sealed class ManagedServer : IDisposable
                         _wake.WaitOne(15000);
                         continue;
                     }
-                    int launchPort = desiredPort;
-                    if (probe == PortProbeResult.ForeignService || !CanBindLoopback(_cfg.ServerHost, desiredPort))
+                    if (probe == PortProbeResult.BusyTimeout && _state == ManagedServerState.ExternalRunning)
                     {
-                        launchPort = PickAvailableLoopbackPort(_cfg.ServerHost, desiredPort);
-                        Log.Warn($"managed server: port {desiredPort} unavailable ({probe}); auto-switching managed server to {_cfg.ServerHost}:{launchPort}");
+                        // External advisor server was slow to respond to probe; avoid tearing down desiredPort prematurely.
+                        _wake.WaitOne(2500);
+                        continue;
                     }
-                    SetEffectivePort(launchPort);
                 }
 
                 string? serverDir = FindBundledServerDir();
                 if (serverDir == null)
                 {
+                    SetEffectivePort(desiredPort);
                     _state = ManagedServerState.NoServerFiles;
                     _detail = "server/advisor_server.py missing";
                     Log.Warn("managed server: bundled server/ directory not found near " + _modDir);
@@ -739,6 +756,7 @@ public sealed class ManagedServer : IDisposable
                 var (effectiveModels, extraModelsDirs) = FindModelsDirs(serverDir);
                 if (effectiveModels == null)
                 {
+                    SetEffectivePort(desiredPort);
                     if (_state != ManagedServerState.WaitingForModels)
                     {
                         Log.Info($"managed server: waiting for .pt weights in {ModelsDir}");
@@ -747,6 +765,18 @@ public sealed class ManagedServer : IDisposable
                     _detail = ModelsDir;
                     _wake.WaitOne(2500);
                     continue;
+                }
+
+                if (!IsOwnedRunning)
+                {
+                    int launchPort = desiredPort;
+                    if (probe is PortProbeResult.ForeignService or PortProbeResult.BusyTimeout
+                        || !CanBindLoopback(_cfg.ServerHost, desiredPort))
+                    {
+                        launchPort = PickAvailableLoopbackPort(_cfg.ServerHost, desiredPort);
+                        Log.Warn($"managed server: port {desiredPort} unavailable ({probe}); auto-switching managed server to {_cfg.ServerHost}:{launchPort}");
+                    }
+                    SetEffectivePort(launchPort);
                 }
 
                 // We have bundled server + at least one readable .pt model + free local port: launch!

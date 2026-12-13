@@ -5,11 +5,14 @@ using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Merchant;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Potions;
 using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
+using MegaCrit.Sts2.Core.GameActions;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
@@ -34,9 +37,11 @@ public static class CombatDecision
     private static readonly HookCache s_hooks = new HookCache();
 
     /// <summary>SpireHost.Driver.Combat/CombatHandler.cs Enumerate (single seat): Ready, or the engine-wide reason.</summary>
-    public static NotReady Enumerate(CombatManager cm, RunManager rm, Player player, CombatContext info, Decision d)
+    public static NotReady Enumerate(CombatManager cm, RunManager rm, Player player, CombatContext info, Decision d, GameAction? allowExecutingAction = null)
     {
-        NotReady engine = CombatReadiness.Engine(cm, rm, out CombatState? state);
+        NotReady engine = allowExecutingAction != null
+            ? EngineBeforeAction(cm, rm, allowExecutingAction, out CombatState? state)
+            : CombatReadiness.Engine(cm, rm, out state);
         if (engine != NotReady.Ready)
         {
             return engine;
@@ -77,6 +82,43 @@ public static class CombatDecision
         finally
         {
             s_hooks.End();
+        }
+        return NotReady.Ready;
+    }
+
+    private static NotReady EngineBeforeAction(CombatManager cm, RunManager rm, GameAction executingAction, out CombatState? state)
+    {
+        state = null;
+        CombatTurnState? turn = cm._turnState;
+        if (turn == null || !turn.IsInProgress)
+        {
+            return NotReady.NoCombat;
+        }
+        state = turn.State;
+        if (cm.IsOverOrEnding)
+        {
+            return NotReady.CombatOverOrEnding;
+        }
+        if (state.CurrentSide != CombatSide.Player)
+        {
+            return NotReady.EnemySide;
+        }
+        if (turn.EndingPlayerTurnPhaseOne || turn.EndingPlayerTurnPhaseTwo)
+        {
+            return NotReady.EndingPlayerTurn;
+        }
+        if (rm.ActionQueueSynchronizer.CombatState != ActionSynchronizerCombatState.PlayPhase)
+        {
+            return NotReady.SynchronizerNotPlayPhase;
+        }
+        ActionExecutor executor = rm.ActionExecutor;
+        if (executor.IsPaused)
+        {
+            return NotReady.ExecutorPaused;
+        }
+        if (executor.CurrentlyRunningAction != null && !ReferenceEquals(executor.CurrentlyRunningAction, executingAction))
+        {
+            return NotReady.ExecutorRunning;
         }
         return NotReady.Ready;
     }

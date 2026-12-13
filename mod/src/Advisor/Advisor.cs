@@ -2,11 +2,18 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using Godot;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.Actions;
+using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Decisions;
 using SpireAdvisor.Game;
@@ -92,20 +99,31 @@ public sealed class AdvisorLoop : IDisposable
     private CardSelectBuilder? _askedSelection;
     private int[] _askedPicked = Array.Empty<int>();
     private CardModel[] _askedPickedCards = Array.Empty<CardModel>();
+    private Task<int?>? _askedCardRewardTask;
+    private CardCreationResult[] _askedCardRewardOptions = Array.Empty<CardCreationResult>();
+    private CardRewardAlternative[] _askedCardRewardExtras = Array.Empty<CardRewardAlternative>();
+    private object? _askedCardRewardRef;
+    private Task<IEnumerable<IReadOnlyList<CardModel>>>? _askedBundleTask;
     private SelectionPrompt? _activeSelectPrompt;
     private object? _pendingParentToken;
     private object? _pendingParentRewardRef;
     private bool _askedOpen;
     private ulong _askedHash;
+    private long _askedSerial;
     private int _askedStep = -1;
     private int _askedFloor;
     private bool _askedByAi;
+    private bool _inStep;
+    private SpireAdvisor.Game.InputEvent? _executingCombatEvent;
+    private GameAction? _executingCombatAction;
+    private readonly List<SpireAdvisor.Game.InputEvent> _singleCombatEvent = new List<SpireAdvisor.Game.InputEvent>(1);
     private int _prevAction = -1;
     private int _prevStepId = -1;
     private bool _shownMapPeek;
     private bool _inMapPeek;
     private bool _proceedOpenedMap;
     private bool _wasInPendingMap;
+    private int _pendingMapVisitedCount = -1;
     private bool _mapUnlockedInRoom;
     private object? _mapUnlockedRoom;
     private bool _heldConfirmPopup;
@@ -153,8 +171,10 @@ public sealed class AdvisorLoop : IDisposable
         _autoPlay = new AutoPlay(cfg);
         RefreshBackgroundGuard();
         _client = new AdvisorClient(cfg.ServerHost, server != null && cfg.AutoManageServer ? server.EffectivePort : cfg.ServerPort);
+        _client.SetPreciseQueueMode(cfg.PreciseFitCapture);
         if (server != null)
         {
+            server.IsClientConnected = () => _client.Connected;
             server.EffectivePortChanged += port => _client.SetPort(port);
             server.ServerReady += () => _client.WakeReconnect();
         }
@@ -187,6 +207,10 @@ public sealed class AdvisorLoop : IDisposable
             hudCollapsed: cfg.HudCollapsed,
             settingsPos: null,
             reopenSettings: false);
+        InputLog.BeforeInput += OnBeforeLocalInput;
+        InputLog.AfterInput += OnAfterLocalInput;
+        InputLog.BeforeCombatActionExecute += OnBeforeCombatActionExecute;
+        InputLog.AfterActionFinished += OnAfterActionFinished;
     }
 
     private void BuildUi(
@@ -212,6 +236,12 @@ public sealed class AdvisorLoop : IDisposable
         _settings.Changed = () =>
         {
             _autoPlay.ApplyConfig(_cfg);
+            _client.SetPreciseQueueMode(_cfg.PreciseFitCapture);
+            if (!_cfg.PreciseFitCapture)
+            {
+                _executingCombatEvent = null;
+                _executingCombatAction = null;
+            }
             _marks.Enabled = _cfg.HighlightEnabled;
             _marks.Clear();
             _topBarWinRate.Enabled = _cfg.ShowTopbarWinrate;
@@ -313,6 +343,10 @@ public sealed class AdvisorLoop : IDisposable
 
     public void Dispose()
     {
+        InputLog.BeforeInput -= OnBeforeLocalInput;
+        InputLog.AfterInput -= OnAfterLocalInput;
+        InputLog.BeforeCombatActionExecute -= OnBeforeCombatActionExecute;
+        InputLog.AfterActionFinished -= OnAfterActionFinished;
         try { _settings.Dispose(); } catch { }
         try { _hud.Dispose(); } catch { }
         try { _hpPopup.Dispose(); } catch { }
@@ -441,10 +475,18 @@ public sealed class AdvisorLoop : IDisposable
         Game.Assist.CancelPending();
         _askedOpen = false;
         _askedHash = 0;
+        _askedSerial = 0;
         _askedStep = -1;
+        _executingCombatEvent = null;
+        _executingCombatAction = null;
         _askedReply = null;
         _askedByAi = false;
         _askedPickedCards = Array.Empty<CardModel>();
+        _askedCardRewardTask = null;
+        _askedCardRewardOptions = Array.Empty<CardCreationResult>();
+        _askedCardRewardExtras = Array.Empty<CardRewardAlternative>();
+        _askedCardRewardRef = null;
+        _askedBundleTask = null;
         _prevAction = -1;
         _prevStepId = -1;
         _shownMapPeek = false;
@@ -522,6 +564,7 @@ public sealed class AdvisorLoop : IDisposable
         _lastHash = 0;
         _reply = null;
         _serverError = "";
+        _fit.FlushAbandonedPendingReplies();
         InvalidateAskedState(clearCardSelect: true);
         _nextScan = 0;
 
@@ -1109,10 +1152,18 @@ public sealed class AdvisorLoop : IDisposable
         _askedLabels.Clear();
         _askedOpen = false;
         _askedHash = 0;
+        _askedSerial = 0;
         _askedStep = -1;
+        _executingCombatEvent = null;
+        _executingCombatAction = null;
         _askedSelection = null;
         _askedPicked = Array.Empty<int>();
         _askedPickedCards = Array.Empty<CardModel>();
+        _askedCardRewardTask = null;
+        _askedCardRewardOptions = Array.Empty<CardCreationResult>();
+        _askedCardRewardExtras = Array.Empty<CardRewardAlternative>();
+        _askedCardRewardRef = null;
+        _askedBundleTask = null;
         _activeSelectPrompt = null;
         _pendingParentToken = null;
         _pendingParentRewardRef = null;
@@ -1123,6 +1174,7 @@ public sealed class AdvisorLoop : IDisposable
         _inMapPeek = false;
         _proceedOpenedMap = false;
         _wasInPendingMap = false;
+        _pendingMapVisitedCount = -1;
         _mapUnlockedInRoom = false;
         _mapUnlockedRoom = null;
         _heldConfirmPopup = false;
@@ -1167,10 +1219,94 @@ public sealed class AdvisorLoop : IDisposable
         _fit.FinalizeCardSelectIfClosed(prompt, finalCards, finalLabels);
     }
 
-    private void Step(double nowMs)
+    private void OnBeforeLocalInput()
+    {
+        if (!_cfg.PreciseFitCapture || _inStep || Game.Assist.Running || Game.Assist.IsDispatchingInput)
+        {
+            return;
+        }
+        if (!_askedOpen || InputLog.Events.Count > 0)
+        {
+            Step(_clock.Elapsed.TotalMilliseconds, fromPreInput: true);
+        }
+    }
+
+    private void OnAfterLocalInput()
+    {
+        if (_cfg.PreciseFitCapture)
+        {
+            RequestImmediateScan();
+        }
+    }
+
+    private void OnBeforeCombatActionExecute(GameAction action)
+    {
+        if (!_cfg.PreciseFitCapture || _inStep)
+        {
+            return;
+        }
+        CombatManager? cm = CombatManager.Instance;
+        if (cm == null || !cm.IsInProgress)
+        {
+            return;
+        }
+        if (!InputLog.TryEventFromGameAction(action, out SpireAdvisor.Game.InputEvent ev))
+        {
+            return;
+        }
+        if (!_askedOpen || _executingCombatEvent.HasValue || _askedKind != DecisionKind.Combat)
+        {
+            Step(_clock.Elapsed.TotalMilliseconds, fromPreInput: true, allowExecutingAction: action);
+        }
+        if (_askedOpen && _askedKind == DecisionKind.Combat && !_executingCombatEvent.HasValue)
+        {
+            _executingCombatEvent = ev;
+            _executingCombatAction = action;
+        }
+    }
+
+    private void OnAfterActionFinished(GameAction action)
+    {
+        if (_executingCombatAction != null && ReferenceEquals(action, _executingCombatAction))
+        {
+            _executingCombatAction = null;
+            if (action.State != GameActionState.Finished)
+            {
+                _executingCombatEvent = null;
+                InputLog.Events.Clear();
+            }
+        }
+        if (_cfg.PreciseFitCapture)
+        {
+            RequestImmediateScan();
+        }
+    }
+
+    private void Step(double nowMs, bool fromPreInput = false, GameAction? allowExecutingAction = null)
+    {
+        if (_inStep)
+        {
+            return;
+        }
+        _inStep = true;
+        try
+        {
+            StepCore(nowMs, fromPreInput, allowExecutingAction);
+        }
+        finally
+        {
+            _inStep = false;
+        }
+    }
+
+    private void StepCore(double nowMs, bool fromPreInput, GameAction? allowExecutingAction)
     {
         ScanGeneration++;
-        ScanResult r = _scanner.Scan();
+        ScanResult r = _scanner.Scan(allowExecutingAction);
+        if ((fromPreInput || allowExecutingAction != null) && r.State is ScanState.NoRun or ScanState.Multiplayer or ScanState.Busy)
+        {
+            return;
+        }
         LastScan = r;
         SyncFitRun();
         if (!_askedOpen && _activeSelectPrompt != null && !_activeSelectPrompt.IsOpen)
@@ -1236,7 +1372,10 @@ public sealed class AdvisorLoop : IDisposable
         if (d.Kind != DecisionKind.Map && _wasInPendingMap)
         {
             _wasInPendingMap = false;
-            if (hasTravelEvent || !ReferenceEquals(currentRoom, _mapUnlockedRoom))
+            int visitedCount = d.Episode?.Run?.VisitedMapCoords.Count ?? -1;
+            bool travelledByCoords = _pendingMapVisitedCount >= 0 && visitedCount > _pendingMapVisitedCount;
+            _pendingMapVisitedCount = -1;
+            if (hasTravelEvent || travelledByCoords || !ReferenceEquals(currentRoom, _mapUnlockedRoom))
             {
                 _fit.CommitPendingProceedAndDeferredSkips();
             }
@@ -1260,10 +1399,15 @@ public sealed class AdvisorLoop : IDisposable
             _mapUnlockedInRoom = true;
             _mapUnlockedRoom = currentRoom;
             _wasInPendingMap = true;
+            _pendingMapVisitedCount = d.Episode?.Run?.VisitedMapCoords.Count ?? -1;
         }
         else if (d.Kind == DecisionKind.Map && _fit.HasPendingProceedOrSkips && !r.MapPeek)
         {
             _wasInPendingMap = true;
+            if (_pendingMapVisitedCount < 0)
+            {
+                _pendingMapVisitedCount = d.Episode?.Run?.VisitedMapCoords.Count ?? -1;
+            }
         }
         else if (d.Kind != DecisionKind.Map)
         {
@@ -1295,6 +1439,10 @@ public sealed class AdvisorLoop : IDisposable
         AskDecision = r.State == ScanState.Ask ? d : null;
         if (hash == _lastHash)
         {
+            if (fromPreInput || allowExecutingAction != null)
+            {
+                return;
+            }
             if (isMapPeek && _askedOpen && InputLog.Events.Count > 0)
             {
                 InvalidateAskedState(clearCardSelect: false, keepMapPeek: true);
@@ -1373,6 +1521,7 @@ public sealed class AdvisorLoop : IDisposable
             req.Header["game_mode"] = runGameMode;
         }
         bool advanceAsk = r.State == ScanState.Ask && !isMapPeek && !returnToAsked;
+        req.IsPeek = !advanceAsk;
         int loggedPrev = advanceAsk ? _prevAction : -1;
         if (advanceAsk)
         {
@@ -1401,7 +1550,23 @@ public sealed class AdvisorLoop : IDisposable
             _askedSelection = r.Selection;
             _askedPicked = r.Selection != null ? (int[])r.Selection.Context.OptionPicked.Clone() : Array.Empty<int>();
             _askedPickedCards = r.Selection != null ? r.Selection.Context.Picked.ToArray() : Array.Empty<CardModel>();
+            if (d.Kind == DecisionKind.CardReward && r.CardRewardScreen != null)
+            {
+                _askedCardRewardTask = r.CardRewardScreen._completionSource?.Task;
+                _askedCardRewardOptions = r.CardRewardScreen._options.ToArray();
+                _askedCardRewardExtras = r.CardRewardScreen._extraOptions.ToArray();
+                _askedCardRewardRef = d.Context is CardRewardContext crc ? crc.Reward : null;
+            }
+            else
+            {
+                _askedCardRewardTask = null;
+                _askedCardRewardOptions = Array.Empty<CardCreationResult>();
+                _askedCardRewardExtras = Array.Empty<CardRewardAlternative>();
+                _askedCardRewardRef = null;
+            }
+            _askedBundleTask = d.Kind == DecisionKind.Bundle ? r.BundleScreen?._completionSource?.Task : null;
             _askedHash = hash;
+            _askedSerial = req.Serial;
             _askedStep = _step;
             _askedFloor = d.Episode?.Run?.TotalFloor ?? 0;
             _askedByAi = false;
@@ -1426,10 +1591,13 @@ public sealed class AdvisorLoop : IDisposable
             File.WriteAllBytes(Path.Combine(dir, $"{_serial:D5}-{d.Kind}{(r.State == ScanState.Auto ? "-auto" : "")}.bin"), frame);
         }
         _client.Post(req);
+        if (fromPreInput || allowExecutingAction != null)
+        {
+            _nextScan = nowMs + _cfg.ScanIntervalMs;
+        }
         Log.Info($"decision #{_serial} {r.State} {d.Kind} actions={d.Actions.Count} prev={loggedPrev} peek={!advanceAsk} encode={_encodeMs:0.00}ms bytes={frame.Length}");
         ConnectionStatus(null);
         Render();
-        _ = nowMs;
     }
 
     private void ResolvePrevious(ScanResult now)
@@ -1437,15 +1605,55 @@ public sealed class AdvisorLoop : IDisposable
         if (!_askedOpen)
         {
             InputLog.Events.Clear();
+            _executingCombatEvent = null;
+            _executingCombatAction = null;
             return;
         }
         Game.Assist.CancelPending(includeDispatched: false);
         int resolvedStep = _askedStep;
+        long askedSerial = _cfg.PreciseFitCapture ? _askedSerial : 0;
+        SpireAdvisor.Game.InputEvent? resolvedCombatEv = _executingCombatEvent;
+        _executingCombatEvent = null;
+        _executingCombatAction = null;
         _askedOpen = false;
         _askedHash = 0;
+        _askedSerial = 0;
         _askedStep = -1;
         bool isSelect = _askedKind == DecisionKind.CardSelect && _askedSelection != null;
-        int action = isSelect ? SelectionStep(now) : InputLog.Match(_asked, InputLog.Events);
+        bool isCardReward = _askedKind == DecisionKind.CardReward && _askedCardRewardTask != null;
+        bool isBundle = _askedKind == DecisionKind.Bundle && _askedBundleTask != null;
+        int action;
+        int fitAction;
+        if (isSelect)
+        {
+            action = SelectionStep(now);
+            fitAction = action;
+        }
+        else if (isCardReward)
+        {
+            action = CardRewardStep();
+            fitAction = action;
+        }
+        else if (isBundle)
+        {
+            action = BundleStep();
+            fitAction = action;
+        }
+        else if (_cfg.PreciseFitCapture && _askedKind == DecisionKind.Combat && resolvedCombatEv.HasValue)
+        {
+            _singleCombatEvent.Clear();
+            _singleCombatEvent.Add(resolvedCombatEv.Value);
+            action = InputLog.MatchDetailed(_asked, _singleCombatEvent, out fitAction);
+        }
+        else if (_cfg.PreciseFitCapture)
+        {
+            action = InputLog.MatchDetailed(_asked, InputLog.Events, out fitAction);
+        }
+        else
+        {
+            action = InputLog.Match(_asked, InputLog.Events);
+            fitAction = action;
+        }
         InputLog.Events.Clear();
         _prevAction = action;
         _prevStepId = action >= 0 ? resolvedStep : -1;
@@ -1470,7 +1678,7 @@ public sealed class AdvisorLoop : IDisposable
             {
                 _pendingParentToken = null;
             }
-            ScoreCardSelection(now, action, byAi);
+            ScoreCardSelection(now, action, byAi, askedSerial);
             if (!_askedSelection!.Prompt.IsOpen && ReferenceEquals(_activeSelectPrompt, _askedSelection.Prompt))
             {
                 _activeSelectPrompt = null;
@@ -1479,12 +1687,13 @@ public sealed class AdvisorLoop : IDisposable
         else
         {
             bool rewardStillPresent = false;
-            if (_askedKind == DecisionKind.CardReward && _pendingParentToken != null)
+            if (_askedKind == DecisionKind.CardReward)
             {
-                object parentToken = _pendingParentToken;
-                object? rewardRef = _pendingParentRewardRef;
+                object? parentToken = _pendingParentToken;
+                object? rewardRef = _pendingParentRewardRef ?? _askedCardRewardRef;
                 _pendingParentToken = null;
                 _pendingParentRewardRef = null;
+                _askedCardRewardRef = null;
 
                 rewardStillPresent = rewardRef != null
                     && now.State is ScanState.Ask or ScanState.Auto
@@ -1495,7 +1704,10 @@ public sealed class AdvisorLoop : IDisposable
                 {
                     // Player pressed Back OR pressed Skip (in STS2, SkipCardRewardAlternative does NOT remove
                     // the CardReward from NRewardsScreen — the player can reopen it anytime until leaving via Map).
-                    _fit.CancelPendingParent(parentToken);
+                    if (parentToken != null)
+                    {
+                        _fit.CancelPendingParent(parentToken);
+                    }
                     if (rewardStillPresent && action >= 0 && !byAi && rewardRef != null)
                     {
                         _fit.StageDeferredRewardSkip(
@@ -1507,7 +1719,8 @@ public sealed class AdvisorLoop : IDisposable
                             action,
                             _askedReply,
                             _asked,
-                            _askedLabels);
+                            _askedLabels,
+                            replySerial: askedSerial);
                     }
                     // Keep the Reward screen's original option weights free from CycleBan.
                     _prevAction = -1;
@@ -1517,13 +1730,16 @@ public sealed class AdvisorLoop : IDisposable
                 {
                     // CardReward was genuinely consumed (a card was picked or a consuming alternative like Singing Bowl).
                     _fit.RemoveDeferredRewardSkip(rewardRef);
-                    _fit.CommitPendingParent(parentToken);
+                    if (parentToken != null)
+                    {
+                        _fit.CommitPendingParent(parentToken);
+                    }
                 }
             }
 
             if (_askedKind == DecisionKind.Map)
             {
-                if (action >= 0 && action < _asked.Count && _asked[action].Verb == Verb.Travel)
+                if (fitAction >= 0 && fitAction < _asked.Count && _asked[fitAction].Verb == Verb.Travel)
                 {
                     // Irreversible point reached: travelling to the next map node commits any staged Proceed & skipped CardRewards.
                     _fit.CommitPendingProceedAndDeferredSkips();
@@ -1545,7 +1761,7 @@ public sealed class AdvisorLoop : IDisposable
                 _pendingParentToken = null;
                 _pendingParentRewardRef = null;
             }
-            else if (action >= 0 && !rewardStillPresent)
+            else if (fitAction >= 0 && !rewardStillPresent)
             {
                 bool openedCancelableSelect = now.State == ScanState.Ask
                     && now.Decision.Kind == DecisionKind.CardSelect
@@ -1556,8 +1772,8 @@ public sealed class AdvisorLoop : IDisposable
                     && now.State == ScanState.Ask
                     && now.Decision.Kind == DecisionKind.CardReward;
                 bool openedBackableMapViaProceed = _askedKind != DecisionKind.Map
-                    && action < _asked.Count
-                    && _asked[action].Verb == Verb.Proceed
+                    && fitAction < _asked.Count
+                    && _asked[fitAction].Verb == Verb.Proceed
                     && now.State is ScanState.Ask or ScanState.Auto
                     && now.Decision.Kind == DecisionKind.Map;
 
@@ -1571,16 +1787,17 @@ public sealed class AdvisorLoop : IDisposable
                         _askedFloor,
                         Labels.Kind(_askedKind),
                         _askedKind.ToString(),
-                        action,
+                        fitAction,
                         _askedReply,
                         _asked,
-                        _askedLabels);
+                        _askedLabels,
+                        replySerial: askedSerial);
                 }
                 else if (openedBackableCardReward)
                 {
                     object? rewardToken = MegaCrit.Sts2.Core.Nodes.Screens.Overlays.NOverlayStack.Instance?.Peek() as object
                         ?? now.Decision.Context;
-                    object? rewardRef = action < _asked.Count ? _asked[action].Source.Object : null;
+                    object? rewardRef = fitAction < _asked.Count ? _asked[fitAction].Source.Object : null;
                     if (rewardToken != null)
                     {
                         _pendingParentToken = rewardToken;
@@ -1591,11 +1808,12 @@ public sealed class AdvisorLoop : IDisposable
                             _askedFloor,
                             Labels.Kind(_askedKind),
                             _askedKind.ToString(),
-                            action,
+                            fitAction,
                             _askedReply,
                             _asked,
                             _askedLabels,
-                            rewardRef);
+                            rewardRef,
+                            replySerial: askedSerial);
                     }
                     else
                     {
@@ -1604,10 +1822,11 @@ public sealed class AdvisorLoop : IDisposable
                             _askedFloor,
                             Labels.Kind(_askedKind),
                             _askedKind.ToString(),
-                            action,
+                            fitAction,
                             _askedReply,
                             _asked,
-                            _askedLabels);
+                            _askedLabels,
+                            replySerial: askedSerial);
                     }
                 }
                 else if (openedBackableMapViaProceed)
@@ -1617,10 +1836,11 @@ public sealed class AdvisorLoop : IDisposable
                         _askedFloor,
                         Labels.Kind(_askedKind),
                         _askedKind.ToString(),
-                        action,
+                        fitAction,
                         _askedReply,
                         _asked,
-                        _askedLabels);
+                        _askedLabels,
+                        replySerial: askedSerial);
                 }
                 else
                 {
@@ -1629,16 +1849,17 @@ public sealed class AdvisorLoop : IDisposable
                         _askedFloor,
                         Labels.Kind(_askedKind),
                         _askedKind.ToString(),
-                        action,
+                        fitAction,
                         _askedReply,
                         _asked,
-                        _askedLabels);
+                        _askedLabels,
+                        replySerial: askedSerial);
                 }
             }
         }
         if (_cfg.LogDecisions)
         {
-            DecisionLog(action);
+            DecisionLog(fitAction >= 0 ? fitAction : action);
         }
     }
 
@@ -1708,6 +1929,100 @@ public sealed class AdvisorLoop : IDisposable
                 {
                     return FindAsked(Verb.SelectCard, o);
                 }
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// Resolves a completed CardReward screen from its authoritative completion task rather than UI click hooks,
+    /// so mobile two-tap confirmation (STS2Mobile) and multi-card preview clicks never drop or conflict.
+    /// </summary>
+    private int CardRewardStep()
+    {
+        Task<int?>? task = _askedCardRewardTask;
+        CardCreationResult[] options = _askedCardRewardOptions;
+        CardRewardAlternative[] extras = _askedCardRewardExtras;
+        _askedCardRewardTask = null;
+        _askedCardRewardOptions = Array.Empty<CardCreationResult>();
+        _askedCardRewardExtras = Array.Empty<CardRewardAlternative>();
+        if (task == null || !task.IsCompletedSuccessfully)
+        {
+            return -1;
+        }
+        int? picked = task.Result;
+        if (!picked.HasValue)
+        {
+            return -1;
+        }
+        int idx = picked.Value;
+        if (idx >= 0 && idx < options.Length)
+        {
+            CardModel card = options[idx].Card;
+            for (int i = 0; i < _asked.Count; i++)
+            {
+                if (_asked[i].Verb == Verb.PickOfferCard
+                    && _asked[i].Source.Index == idx
+                    && ReferenceEquals(_asked[i].Source.Object, card))
+                {
+                    return i;
+                }
+            }
+            for (int i = 0; i < _asked.Count; i++)
+            {
+                if (_asked[i].Verb == Verb.PickOfferCard && ReferenceEquals(_asked[i].Source.Object, card))
+                {
+                    return i;
+                }
+            }
+            return FindAsked(Verb.PickOfferCard, idx);
+        }
+        int extraIdx = idx - options.Length;
+        if (extraIdx >= 0 && extraIdx < extras.Length)
+        {
+            CardRewardAlternative alt = extras[extraIdx];
+            for (int i = 0; i < _asked.Count; i++)
+            {
+                if (_asked[i].Verb == Verb.ChooseOption && ReferenceEquals(_asked[i].Source.Object, alt))
+                {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// Resolves a completed NChooseABundleSelectionScreen from its authoritative completion task rather than UI button hooks.
+    /// </summary>
+    private int BundleStep()
+    {
+        Task<IEnumerable<IReadOnlyList<CardModel>>>? task = _askedBundleTask;
+        _askedBundleTask = null;
+        if (task == null || !task.IsCompletedSuccessfully)
+        {
+            return -1;
+        }
+        IReadOnlyList<CardModel>? chosen = task.Result?.FirstOrDefault();
+        if (chosen == null)
+        {
+            return FindAsked(Verb.Skip, -1);
+        }
+        for (int i = 0; i < _asked.Count; i++)
+        {
+            if (_asked[i].Verb == Verb.ChooseOption && ReferenceEquals(_asked[i].Source.Object, chosen))
+            {
+                return i;
+            }
+        }
+        for (int i = 0; i < _asked.Count; i++)
+        {
+            if (_asked[i].Verb == Verb.ChooseOption
+                && _asked[i].Source.Object is IReadOnlyList<CardModel> offer
+                && offer.Count == chosen.Count
+                && offer.SequenceEqual(chosen))
+            {
+                return i;
             }
         }
         return -1;
@@ -1807,7 +2122,7 @@ public sealed class AdvisorLoop : IDisposable
         _fit.SyncRun(run, seed, run.TotalFloor, _scanner.Episode, combatState, combatRound);
     }
 
-    private void ScoreCardSelection(ScanResult now, int action, bool byAi)
+    private void ScoreCardSelection(ScanResult now, int action, bool byAi, long askedSerial)
     {
         CardSelectBuilder sel = _askedSelection!;
         SelectionPrompt prompt = sel.Prompt;
@@ -1871,7 +2186,8 @@ public sealed class AdvisorLoop : IDisposable
             _askedLabels,
             finalOrdinals,
             finalLabels,
-            pickedAfterCards);
+            pickedAfterCards,
+            replySerial: askedSerial);
     }
 
     /// <summary>HUD tooltip body: decision count plus the three largest player/model disagreements of this run.</summary>
@@ -1970,89 +2286,117 @@ public sealed class AdvisorLoop : IDisposable
 
     private void PollReply()
     {
-        JsonObject? reply = _client.TakeReply(out long serial);
-        if (reply == null)
+        bool fitUpdated = false;
+        bool latestUpdated = false;
+        while (true)
         {
-            return;
-        }
-        // Always sync model metadata and reset_flags even if a newer scan superseded this serial,
-        // so a slow auto-switch / reset_flags_mismatch negotiation is never dropped.
-        ApplyModelMetaFromReply(reply, isFullHello: false);
-        if (reply["reset_flags"] is JsonValue rfv && rfv.TryGetValue(out int rf))
-        {
-            bool changed = ApplyResetFlags(rf);
-            if (reply["ok"]?.GetValue<bool>() != true && string.Equals((string?)reply["error"], "reset_flags_mismatch", StringComparison.Ordinal))
+            JsonObject? reply = _client.TakeReply(out long serial);
+            if (reply == null)
             {
-                if (changed)
+                break;
+            }
+            // Always sync model metadata and reset_flags even if a newer scan superseded this serial,
+            // so a slow auto-switch / reset_flags_mismatch negotiation is never dropped.
+            ApplyModelMetaFromReply(reply, isFullHello: false);
+            if (reply["reset_flags"] is JsonValue rfv && rfv.TryGetValue(out int rf))
+            {
+                bool changed = ApplyResetFlags(rf);
+                if (reply["ok"]?.GetValue<bool>() != true && string.Equals((string?)reply["error"], "reset_flags_mismatch", StringComparison.Ordinal))
                 {
-                    _rfMismatchStreak = 0;
-                    _lastMismatchRf = rf;
-                }
-                else
-                {
-                    if (_lastMismatchRf == rf)
+                    if (_fit.DropPendingReply(serial))
                     {
-                        _rfMismatchStreak++;
+                        fitUpdated = true;
+                    }
+                    if (changed)
+                    {
+                        _rfMismatchStreak = 0;
+                        _lastMismatchRf = rf;
                     }
                     else
                     {
-                        _lastMismatchRf = rf;
-                        _rfMismatchStreak = 1;
-                    }
-                    if (_rfMismatchStreak >= 2)
-                    {
-                        _shownSerial = serial;
+                        if (_lastMismatchRf == rf)
+                        {
+                            _rfMismatchStreak++;
+                        }
+                        else
+                        {
+                            _lastMismatchRf = rf;
+                            _rfMismatchStreak = 1;
+                        }
+                        if (_rfMismatchStreak >= 2)
+                        {
+                            _shownSerial = serial;
+                            _reply = null;
+                            _serverError = Labels.Chinese
+                                ? $"观测协议不匹配 (reset_flags={rf})：请确认 SpireAdvisor Mod 与本地推理服务已同步更新到同一版本"
+                                : $"Frame schema mismatch (reset_flags={rf}): ensure SpireAdvisor mod and inference server are updated to the same version";
+                            UpdateHeaderModel();
+                            UpdateMismatchWarning();
+                            ConnectionStatus(null);
+                            Render();
+                            return;
+                        }
+                        _lastHash = 0;
                         _reply = null;
-                        _serverError = Labels.Chinese
-                            ? $"观测协议不匹配 (reset_flags={rf})：请确认 SpireAdvisor Mod 与本地推理服务已同步更新到同一版本"
-                            : $"Frame schema mismatch (reset_flags={rf}): ensure SpireAdvisor mod and inference server are updated to the same version";
-                        UpdateHeaderModel();
-                        UpdateMismatchWarning();
-                        ConnectionStatus(null);
-                        Render();
-                        return;
+                        InvalidateAskedState(clearCardSelect: false);
                     }
-                    _lastHash = 0;
-                    _reply = null;
-                    InvalidateAskedState(clearCardSelect: false);
+                    _serverError = "";
+                    if (_shownState == ScanState.Ask && _step > 0)
+                    {
+                        _skipNextStepIncrement = true;
+                    }
+                    _nextScan = 0;
+                    UpdateHeaderModel();
+                    UpdateMismatchWarning();
+                    return;
                 }
-                _serverError = "";
-                if (_shownState == ScanState.Ask && _step > 0)
+            }
+            bool ok = reply["ok"]?.GetValue<bool>() == true;
+            if (ok)
+            {
+                if (_fit.ResolvePendingReply(serial, reply))
                 {
-                    _skipNextStepIncrement = true;
+                    fitUpdated = true;
                 }
-                _nextScan = 0;
+            }
+            else if (_fit.DropPendingReply(serial))
+            {
+                fitUpdated = true;
+            }
+            if (serial != _serial)
+            {
+                continue;
+            }
+            if (!ok)
+            {
+                _shownSerial = serial;
+                _reply = null;
+                _serverError = (Labels.Chinese ? "推理服务报错: " : "server error: ") + (string?)reply["error"];
                 UpdateHeaderModel();
                 UpdateMismatchWarning();
+                ConnectionStatus(null);
+                Render();
                 return;
             }
-        }
-        if (serial != _serial)
-        {
-            return;
-        }
-        if (reply["ok"]?.GetValue<bool>() != true)
-        {
+            _rfMismatchStreak = 0;
+            _lastMismatchRf = 0;
+            _serverError = "";
             _shownSerial = serial;
-            _reply = null;
-            _serverError = (Labels.Chinese ? "推理服务报错: " : "server error: ") + (string?)reply["error"];
-            UpdateHeaderModel();
-            UpdateMismatchWarning();
-            ConnectionStatus(null);
-            Render();
-            return;
+            _reply = reply;
+            if (_shownState == ScanState.Ask && !_shownMapPeek)
+            {
+                _askedReply = reply;
+            }
+            latestUpdated = true;
         }
-        _rfMismatchStreak = 0;
-        _lastMismatchRf = 0;
-        _serverError = "";
-        _shownSerial = serial;
-        _reply = reply;
-        if (_shownState == ScanState.Ask && !_shownMapPeek)
+        if (latestUpdated || fitUpdated)
         {
-            _askedReply = reply;
+            if (latestUpdated)
+            {
+                ConnectionStatus(null);
+            }
+            Render();
         }
-        ConnectionStatus(null);
-        Render();
     }
 
     private void ConnectionStatus(string? busy)
