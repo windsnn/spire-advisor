@@ -1720,11 +1720,12 @@ public sealed class AdvisorLoop : IDisposable
                             _askedReply,
                             _asked,
                             _askedLabels,
-                            replySerial: askedSerial);
+                            replySerial: askedSerial,
+                            offerHash: CardRewardOfferHash(_asked, now.Decision.Episode?.Run));
                     }
-                    // Keep the Reward screen's original option weights free from CycleBan.
-                    _prevAction = -1;
-                    _prevStepId = -1;
+                    // Keep _prevAction / _prevStepId intact when action >= 0 (e.g. Skip) so the server
+                    // records the CardReward decline in PublicHistory, CycleBan, and UXGuard instead of
+                    // resetting trackers and leaving the skipped CardReward recommended at 100%.
                 }
                 else
                 {
@@ -1873,6 +1874,66 @@ public sealed class AdvisorLoop : IDisposable
             }
         }
         return false;
+    }
+
+    private static ulong CardRewardOfferHash(IReadOnlyList<LegalAction> actions, RunState? run)
+    {
+        ulong h = 14695981039346656037UL;
+        static void Mix(ref ulong hash, string? text)
+        {
+            if (text != null)
+            {
+                for (int i = 0; i < text.Length; i++)
+                {
+                    hash ^= text[i];
+                    hash *= 1099511628211UL;
+                }
+            }
+            hash ^= 0xFFUL;
+            hash *= 1099511628211UL;
+        }
+        static void MixInt(ref ulong hash, int val)
+        {
+            hash ^= unchecked((uint)val);
+            hash *= 1099511628211UL;
+        }
+        if (run != null && run.Players.Count > 0)
+        {
+            var p = run.Players[0];
+            var deck = p.Deck.Cards;
+            MixInt(ref h, deck.Count);
+            for (int i = 0; i < deck.Count; i++)
+            {
+                CardModel dc = deck[i];
+                Mix(ref h, dc.Id.Entry);
+                MixInt(ref h, dc.CurrentUpgradeLevel);
+                Mix(ref h, dc.Enchantment?.Id.Entry);
+                MixInt(ref h, dc.Enchantment?.Amount ?? 0);
+            }
+            var relics = p.Relics;
+            MixInt(ref h, relics.Count);
+            for (int i = 0; i < relics.Count; i++)
+            {
+                Mix(ref h, relics[i].Id.Entry);
+            }
+        }
+        for (int i = 0; i < actions.Count; i++)
+        {
+            LegalAction a = actions[i];
+            MixInt(ref h, (int)a.Verb);
+            if (a.Verb == Verb.PickOfferCard && a.Source.Kind == RefKind.Card && a.Source.Object is CardModel card)
+            {
+                Mix(ref h, card.Id.Entry);
+                MixInt(ref h, card.CurrentUpgradeLevel);
+                Mix(ref h, card.Enchantment?.Id.Entry);
+                MixInt(ref h, card.Enchantment?.Amount ?? 0);
+            }
+            else if (a.Verb == Verb.ChooseOption && a.Source.Kind == RefKind.CardRewardAlt && a.Source.Object is CardRewardAlternative alt)
+            {
+                Mix(ref h, alt.OptionId);
+            }
+        }
+        return h == 0 ? 1UL : h;
     }
 
     private int SelectionStep(ScanResult now)

@@ -157,6 +157,7 @@ public sealed class FitTracker
     {
         public object? PromptToken;
         public object? RewardRef;
+        public ulong OfferHash;
         public FitDomain Domain;
         public int Floor;
         public string KindLabel = "";
@@ -511,12 +512,14 @@ public sealed class FitTracker
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
         IReadOnlyList<string> labels,
-        long replySerial)
+        long replySerial,
+        ulong offerHash = 0)
     {
         return new StagedStep
         {
             PromptToken = promptToken,
             RewardRef = rewardRef,
+            OfferHash = offerHash,
             Domain = domain,
             Floor = floor,
             KindLabel = kindLabel,
@@ -605,15 +608,20 @@ public sealed class FitTracker
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
         IReadOnlyList<string> labels,
-        long replySerial = 0)
+        long replySerial = 0,
+        ulong offerHash = 0)
     {
         lock (_lock)
         {
-            StagedStep step = MakeStagedStep(null, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial);
+            StagedStep step = MakeStagedStep(null, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial, offerHash);
             for (int i = 0; i < _deferredRewardSkips.Count; i++)
             {
                 if (ReferenceEquals(_deferredRewardSkips[i].RewardRef, rewardRef))
                 {
+                    if (offerHash != 0 && _deferredRewardSkips[i].OfferHash == offerHash)
+                    {
+                        return;
+                    }
                     _deferredRewardSkips[i] = step;
                     return;
                 }
