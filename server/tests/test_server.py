@@ -1430,6 +1430,153 @@ class TestInferAndServerResilience(unittest.TestCase):
             self.assertEqual(calls, ["cuda", "cpu"])
             self.assertEqual(eng.device.type, "cpu")
 
+    def test_peek_consumes_pending_only_when_prev_action_provided(self) -> None:
+        vocab = Vocab.load(_REPO_DIR / "vocab" / "vocab.json")
+        catalog = Catalog.load(_REPO_DIR / "vocab" / "catalog.json", vocab)
+        engine = _build_tiny_engine(
+            ux_guard=True,
+            vocab=vocab,
+            catalog=catalog,
+            forecast=True,
+            calc=True,
+            route_summary=True,
+            known_draw_positions=True,
+            structured_obs=True,
+            public_inputs_v2=True,
+            fool_mech=True,
+        )
+        guard = engine.ux_guard
+        sil_id = vocab.id("character", "SILENT")
+        strike_id = vocab.id("card", "STRIKE_SILENT")
+        offer_id = vocab.id("card", "BLADE_DANCE")
+        skip_alt_id = next(iter(guard.alt_skip_ids))
+        deck = [(int(S.Zone.DECK), 0, 1, strike_id, 0)]
+
+        # 1. Ask Reward (step 0): CardReward (row 0), Proceed (row 1)
+        f_rew0 = _pack_obs_frame(
+            vocab_hash=vocab.hash,
+            catalog_hash=catalog.hash,
+            episode_id=1,
+            step_id=0,
+            kind=int(S.Kind.REWARD),
+            floor=12,
+            in_combat=False,
+            seats=[(0, sil_id, 0)],
+            cards=deck,
+            options=[
+                (int(S.OptionKind.REWARD_ITEM), 0, guard.reward_card_id, 0, -1, -1),
+            ],
+            actions=[
+                (int(S.Verb.CHOOSE_OPTION), 0, int(S.Table.OPTIONS)),
+                (int(S.Verb.PROCEED), 0),
+            ],
+            include_forecast=True, include_calc=True, include_struct_ref=True, include_public_v2=True,
+        )
+        r0 = engine.infer(req_id=1, game="peek-prev", frame_bytes=f_rew0, peek=False)
+        self.assertTrue(r0["ok"])
+
+        # 2. Ask CardReward (step 1, prev_action=0, prev_step_id=0): Pick (row 0), Skip (row 1)
+        f_cr1 = _pack_obs_frame(
+            vocab_hash=vocab.hash,
+            catalog_hash=catalog.hash,
+            episode_id=1,
+            step_id=1,
+            kind=int(S.Kind.CARD_REWARD),
+            floor=12,
+            in_combat=False,
+            seats=[(0, sil_id, 0)],
+            cards=deck + [(int(S.Zone.OFFER), 0, 1, offer_id, 0)],
+            options=[(int(S.OptionKind.CARD_REWARD_ALT), 0, skip_alt_id, 0, -1, -1)],
+            actions=[
+                (int(S.Verb.PICK_OFFER_CARD), 1, int(S.Table.CARDS)),
+                (int(S.Verb.SKIP), 0, int(S.Table.OPTIONS)),
+            ],
+            include_forecast=True, include_calc=True, include_struct_ref=True, include_public_v2=True,
+        )
+        r1 = engine.infer(req_id=2, game="peek-prev", frame_bytes=f_cr1, prev_action=0, prev_step_id=0, peek=False)
+        self.assertTrue(r1["ok"])
+
+        # 3. MapPeek (peek=True, prev_action=-1): MUST NOT consume pending_frame!
+        f_peek = _pack_obs_frame(
+            vocab_hash=vocab.hash,
+            catalog_hash=catalog.hash,
+            episode_id=1,
+            step_id=1,
+            kind=int(S.Kind.MAP),
+            floor=12,
+            in_combat=False,
+            seats=[(0, sil_id, 0)],
+            actions=[(int(S.Verb.TRAVEL), 0)],
+            include_forecast=True, include_calc=True, include_struct_ref=True, include_public_v2=True,
+        )
+        r_map_peek = engine.infer(req_id=3, game="peek-prev", frame_bytes=f_peek, prev_action=-1, peek=True)
+        self.assertTrue(r_map_peek["ok"])
+        self.assertIsNotNone(engine.games["peek-prev"].pending_frame)
+        self.assertEqual(guard._state("peek-prev", 12, 1, peek=True).reward_sets[-1].skipped_cr_pos, set())
+
+        # 4. Auto Reward (peek=True, prev_action=1, prev_step_id=1): MUST consume pending_frame (CardReward -> Skip)
+        f_auto_rew = _pack_obs_frame(
+            vocab_hash=vocab.hash,
+            catalog_hash=catalog.hash,
+            episode_id=1,
+            step_id=2,
+            kind=int(S.Kind.REWARD),
+            floor=12,
+            in_combat=False,
+            seats=[(0, sil_id, 0)],
+            cards=deck,
+            actions=[(int(S.Verb.PROCEED), 0)],
+            include_forecast=True, include_calc=True, include_struct_ref=True, include_public_v2=True,
+        )
+        r_auto = engine.infer(
+            req_id=4, game="peek-prev", frame_bytes=f_auto_rew, prev_action=1, prev_step_id=1, peek=True
+        )
+        self.assertTrue(r_auto["ok"])
+        self.assertIsNone(engine.games["peek-prev"].pending_frame)
+        self.assertEqual(guard._state("peek-prev", 12, 1, peek=True).reward_sets[-1].skipped_cr_pos, {0})
+
+        # 5. Subsequent Ask Reward (step 3, peek=False, prev_action=-1): skipped CardReward MUST be
+        # remembered by both CycleBan (banned_rows) and UXGuard (skipped_cr_pos)!
+        orig_net = engine.model.net
+
+        class _PreferRow0Net(torch.nn.Module):
+            def forward(self, batch):
+                out = orig_net(batch)
+                logits = out["logits"].clone()
+                logits[:, 0] = logits[:, 0] + 5.0
+                if engine.model.raw_score_box[0] is not None:
+                    engine.model.raw_score_box[0] = engine.model.raw_score_box[0].clone()
+                    engine.model.raw_score_box[0][:, 0] = engine.model.raw_score_box[0][:, 0] + 5.0
+                out["logits"] = logits
+                return out
+
+        engine.model.net = _PreferRow0Net()
+        f_rew2 = _pack_obs_frame(
+            vocab_hash=vocab.hash,
+            catalog_hash=catalog.hash,
+            episode_id=1,
+            step_id=3,
+            kind=int(S.Kind.REWARD),
+            floor=12,
+            in_combat=False,
+            seats=[(0, sil_id, 0)],
+            cards=deck,
+            options=[
+                (int(S.OptionKind.REWARD_ITEM), 0, guard.reward_card_id, 0, -1, -1),
+            ],
+            actions=[
+                (int(S.Verb.CHOOSE_OPTION), 0, int(S.Table.OPTIONS)),
+                (int(S.Verb.PROCEED), 0),
+            ],
+            include_forecast=True, include_calc=True, include_struct_ref=True, include_public_v2=True,
+        )
+        r2 = engine.infer(req_id=5, game="peek-prev", frame_bytes=f_rew2, prev_action=-1, peek=False)
+        self.assertTrue(r2["ok"])
+        self.assertFalse(r2["trackers_reset"])
+        self.assertTrue(r2["status"]["cycle_banned"])
+        self.assertIn(0, r2["status"]["banned_rows"])
+        self.assertEqual(r2["actions"][0]["row"], 1)
+
     def test_s49_structured_refs_6939_and_dynamic_reset_flags_mismatch(self) -> None:
         # Build full S49 model: forecast + calc + route_summary + known_draw_positions + structured_obs => 6939!
         s49_model = _build_tiny_loaded_model(

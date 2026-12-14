@@ -443,6 +443,10 @@ public sealed class AutoPlay
                 return;
             }
             targetRow = (int)arr[0]!["row"]!;
+            if (scan.AutoIndex >= 0 && scan.AutoIndex < d.Actions.Count && !IsRowBanned(arr, scan.AutoIndex))
+            {
+                targetRow = scan.AutoIndex;
+            }
         }
 
         if (targetRow < 0 || targetRow >= d.Actions.Count)
@@ -570,6 +574,21 @@ public sealed class AutoPlay
         }
     }
 
+    private static bool IsRowBanned(JsonArray actions, int row)
+    {
+        for (int i = 0; i < actions.Count; i++)
+        {
+            if (actions[i] is JsonObject obj
+                && obj["row"] is JsonValue rv
+                && rv.TryGetValue(out int r)
+                && r == row)
+            {
+                return obj["banned"]?.GetValue<bool>() == true;
+            }
+        }
+        return false;
+    }
+
     private int ComputeDelayMs(Decision d, int row, ScanResult scan)
     {
         LegalAction a = d.Actions[row];
@@ -577,7 +596,7 @@ public sealed class AutoPlay
         {
             return MapMs;
         }
-        if (scan.State == ScanState.Auto)
+        if (scan.State == ScanState.Auto || (scan.AutoIndex >= 0 && row == scan.AutoIndex))
         {
             return scan.UiOnly ? Math.Max(220, AutoProceedMs * 2 / 3) : AutoProceedMs;
         }

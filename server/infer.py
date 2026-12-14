@@ -2284,10 +2284,15 @@ class AdvisorEngine:
             )
 
             trackers_reset = False
-            if not peek and not same_step_rescore and state.pending_frame is not None:
+            consume_pending = (
+                not same_step_rescore
+                and state.pending_frame is not None
+                and (not peek or prev_action >= 0)
+            )
+            if consume_pending:
                 pf = state.pending_frame
                 ps = state.pending_sample
-                assert ps is not None
+                assert pf is not None and ps is not None
                 step_match = (prev_step_id is None) or (int(prev_step_id) == int(pf.step_id))
                 valid_prev = (
                     step_match

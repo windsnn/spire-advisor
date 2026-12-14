@@ -129,8 +129,16 @@ public sealed class AdvisorLoop : IDisposable
     private int _pendingMapVisitedCount = -1;
     private bool _mapUnlockedInRoom;
     private object? _mapUnlockedRoom;
+    private object? _askedRoom;
+    private bool _awaitingProceedMap;
+    private object? _awaitingProceedRoom;
+    private DecisionKind _awaitingProceedKind;
+    private double _awaitingProceedUntilMs;
+    private const double ProceedTransitionGraceMs = 2500.0;
     private bool _heldConfirmPopup;
     private bool _askedInCombat;
+    private bool _askedRewardOpenPotionSlot;
+    private bool _askedRewardHasEctoplasm;
     private JsonObject? _askedReply;
 
     private string _lastError = "";
@@ -488,6 +496,9 @@ public sealed class AdvisorLoop : IDisposable
         _executingCombatAction = null;
         _askedReply = null;
         _askedByAi = false;
+        _askedRoom = null;
+        _askedRewardOpenPotionSlot = false;
+        _askedRewardHasEctoplasm = false;
         _askedPickedCards = Array.Empty<CardModel>();
         _askedCardRewardTask = null;
         _askedCardRewardOptions = Array.Empty<CardCreationResult>();
@@ -513,6 +524,10 @@ public sealed class AdvisorLoop : IDisposable
             _activeSelectPrompt = null;
             _pendingParentToken = null;
             _pendingParentRewardRef = null;
+            _awaitingProceedMap = false;
+            _awaitingProceedRoom = null;
+            _awaitingProceedKind = DecisionKind.None;
+            _awaitingProceedUntilMs = 0;
         }
     }
 
@@ -1190,6 +1205,11 @@ public sealed class AdvisorLoop : IDisposable
         _pendingMapVisitedCount = -1;
         _mapUnlockedInRoom = false;
         _mapUnlockedRoom = null;
+        _askedRoom = null;
+        _awaitingProceedMap = false;
+        _awaitingProceedRoom = null;
+        _awaitingProceedKind = DecisionKind.None;
+        _awaitingProceedUntilMs = 0;
         _heldConfirmPopup = false;
         _step = 0;
         _autoSteps = 0;
@@ -1200,6 +1220,9 @@ public sealed class AdvisorLoop : IDisposable
         _lastMismatchRf = 0;
         _askedFloor = 0;
         _askedByAi = false;
+        _askedInCombat = false;
+        _askedRewardOpenPotionSlot = false;
+        _askedRewardHasEctoplasm = false;
         _fit.ClearAllPending();
         InputLog.Events.Clear();
     }
@@ -1386,6 +1409,51 @@ public sealed class AdvisorLoop : IDisposable
         object? currentRoom = d.Episode?.Run?.CurrentRoom;
         bool hasTravelEvent = InputLog.Events.Exists(e => e.Verb == Verb.Travel);
         bool hasProceedEvent = InputLog.Events.Exists(e => e.Verb == Verb.Proceed);
+        bool hasNonProceedEvent = InputLog.Events.Exists(e => e.Verb != Verb.Proceed);
+
+        if (_awaitingProceedMap)
+        {
+            bool sameRoomAndKind = d.Kind == _awaitingProceedKind && ReferenceEquals(currentRoom, _awaitingProceedRoom);
+            if (!sameRoomAndKind || hasNonProceedEvent || nowMs >= _awaitingProceedUntilMs)
+            {
+                string endReason = !sameRoomAndKind
+                    ? $"transition->{d.Kind}"
+                    : (hasNonProceedEvent ? "non-proceed-input" : "timeout");
+                Log.Info($"[Fit] proceed-await-end reason={endReason} awaited={_awaitingProceedKind} next={r.State}/{d.Kind} sameRoom={ReferenceEquals(currentRoom, _awaitingProceedRoom)}");
+                if (d.Kind == DecisionKind.Map && ReferenceEquals(currentRoom, _awaitingProceedRoom))
+                {
+                    _proceedOpenedMap = true;
+                }
+                else if (!ReferenceEquals(currentRoom, _awaitingProceedRoom) && _fit.HasPendingProceedOrSkips)
+                {
+                    _fit.CommitPendingProceedAndDeferredSkips();
+                }
+                else if (hasNonProceedEvent || (sameRoomAndKind && nowMs >= _awaitingProceedUntilMs))
+                {
+                    _fit.CancelPendingProceed();
+                    _mapUnlockedInRoom = false;
+                    _mapUnlockedRoom = null;
+                    _prevAction = -1;
+                    _prevStepId = -1;
+                    _lastHash = 0;
+                }
+                _awaitingProceedMap = false;
+                _awaitingProceedRoom = null;
+                _awaitingProceedKind = DecisionKind.None;
+                _awaitingProceedUntilMs = 0;
+            }
+            else
+            {
+                InputLog.Events.RemoveAll(e => e.Verb == Verb.Proceed);
+                AskDecision = null;
+                _marks.Clear();
+                _lastMarked = -1;
+                _shownState = ScanState.Busy;
+                ConnectionStatus(Labels.Chinese ? "等待中 · 正在切换地图" : "waiting · opening map");
+                UpdateMismatchWarning();
+                return;
+            }
+        }
 
         // If we just exited a Map screen (including single-node ScanState.Auto maps) before ResolvePrevious,
         // settle or cancel any pending Proceed / deferred CardReward skips based on whether we actually left the room.
@@ -1407,8 +1475,32 @@ public sealed class AdvisorLoop : IDisposable
 
         if (!ReferenceEquals(currentRoom, _mapUnlockedRoom) || d.Kind == DecisionKind.Combat)
         {
+            if (_mapUnlockedRoom != null && !ReferenceEquals(currentRoom, _mapUnlockedRoom) && _fit.HasPendingProceedOrSkips)
+            {
+                _fit.CommitPendingProceedAndDeferredSkips();
+            }
             _mapUnlockedInRoom = false;
             _mapUnlockedRoom = null;
+        }
+
+        if (!_askedOpen && !fromPreInput && hasProceedEvent && !hasNonProceedEvent
+            && d.Kind is not (DecisionKind.Map or DecisionKind.Combat or DecisionKind.Confirm))
+        {
+            InputLog.Events.RemoveAll(e => e.Verb == Verb.Proceed);
+            _mapUnlockedInRoom = true;
+            _mapUnlockedRoom = currentRoom;
+            _awaitingProceedMap = true;
+            _awaitingProceedRoom = currentRoom;
+            _awaitingProceedKind = d.Kind;
+            _awaitingProceedUntilMs = nowMs + ProceedTransitionGraceMs;
+            AskDecision = null;
+            _marks.Clear();
+            _lastMarked = -1;
+            _shownState = ScanState.Busy;
+            Log.Info($"[Fit] proceed-await-start kind={d.Kind} serial=0 step={_step} f={d.Episode?.Run?.TotalFloor ?? 0} byAi=False auto=True");
+            ConnectionStatus(Labels.Chinese ? "等待中 · 正在切换地图" : "waiting · opening map");
+            UpdateMismatchWarning();
+            return;
         }
 
         bool openedMapViaProceed = d.Kind == DecisionKind.Map
@@ -1510,7 +1602,17 @@ public sealed class AdvisorLoop : IDisposable
         _serverError = "";
         if (!holdAsked)
         {
-            ResolvePrevious(r);
+            ResolvePrevious(r, nowMs);
+            if (_awaitingProceedMap)
+            {
+                AskDecision = null;
+                _marks.Clear();
+                _lastMarked = -1;
+                _shownState = ScanState.Busy;
+                ConnectionStatus(Labels.Chinese ? "等待中 · 正在切换地图" : "waiting · opening map");
+                UpdateMismatchWarning();
+                return;
+            }
         }
         if (!_askedOpen && d.Episode?.Run is { } settledRun && settledRun.CurrentRoom is { } settledRoom)
         {
@@ -1557,8 +1659,9 @@ public sealed class AdvisorLoop : IDisposable
             req.Header["game_mode"] = runGameMode;
         }
         bool advanceAsk = r.State == ScanState.Ask && !isMapPeek && !returnToAsked;
+        bool sendAutoFeedback = !advanceAsk && r.State == ScanState.Auto && !isMapPeek && !returnToAsked && _prevAction >= 0;
         req.IsPeek = !advanceAsk;
-        int loggedPrev = advanceAsk ? _prevAction : -1;
+        int loggedPrev = (advanceAsk || sendAutoFeedback) ? _prevAction : -1;
         if (advanceAsk)
         {
             if (_skipNextStepIncrement && _step > 0)
@@ -1583,6 +1686,25 @@ public sealed class AdvisorLoop : IDisposable
             _askedLabels.AddRange(_shownLabels);
             _askedKind = d.Kind;
             _askedInCombat = IsCombatDecision(d);
+            bool hasOpenPotionSlot = false;
+            bool hasEctoplasm = false;
+            if (d.Kind == DecisionKind.Reward && d.Episode?.Run is RunState rewardRun
+                && d.ActingSeat >= 0 && d.ActingSeat < rewardRun.Players.Count)
+            {
+                var rewardPlayer = rewardRun.Players[d.ActingSeat];
+                hasOpenPotionSlot = rewardPlayer.HasOpenPotionSlots;
+                IReadOnlyList<RelicModel> ownedRelics = rewardPlayer.Relics;
+                for (int ri = 0; ri < ownedRelics.Count; ri++)
+                {
+                    if (string.Equals(ownedRelics[ri].Id.Entry, "ECTOPLASM", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasEctoplasm = true;
+                        break;
+                    }
+                }
+            }
+            _askedRewardOpenPotionSlot = hasOpenPotionSlot;
+            _askedRewardHasEctoplasm = hasEctoplasm;
             _askedSelection = r.Selection;
             _askedPicked = r.Selection != null ? (int[])r.Selection.Context.OptionPicked.Clone() : Array.Empty<int>();
             _askedPickedCards = r.Selection != null ? r.Selection.Context.Picked.ToArray() : Array.Empty<CardModel>();
@@ -1605,6 +1727,7 @@ public sealed class AdvisorLoop : IDisposable
             _askedSerial = req.Serial;
             _askedStep = _step;
             _askedFloor = d.Episode?.Run?.TotalFloor ?? 0;
+            _askedRoom = currentRoom;
             _askedByAi = false;
             _askedOpen = true;
             _askedReply = null;
@@ -1617,7 +1740,20 @@ public sealed class AdvisorLoop : IDisposable
             {
                 _autoSteps++;
             }
-            req.Header["prev_action"] = -1;
+            if (sendAutoFeedback)
+            {
+                req.Header["prev_action"] = _prevAction;
+                if (_prevStepId >= 0)
+                {
+                    req.Header["prev_step_id"] = _prevStepId;
+                }
+                _prevAction = -1;
+                _prevStepId = -1;
+            }
+            else
+            {
+                req.Header["prev_action"] = -1;
+            }
             req.Header["peek"] = true;
         }
         if (_cfg.DumpFrames)
@@ -1637,7 +1773,7 @@ public sealed class AdvisorLoop : IDisposable
         Render();
     }
 
-    private void ResolvePrevious(ScanResult now)
+    private void ResolvePrevious(ScanResult now, double nowMs)
     {
         if (!_askedOpen)
         {
@@ -1803,6 +1939,15 @@ public sealed class AdvisorLoop : IDisposable
                 }
             }
 
+            bool matchedProceed = fitAction >= 0
+                && fitAction < _asked.Count
+                && _asked[fitAction].Verb == Verb.Proceed;
+            bool awaitingSameRoomProceedTransition = _askedKind != DecisionKind.Map
+                && matchedProceed
+                && now.State is ScanState.Ask or ScanState.Auto
+                && now.Decision.Kind == _askedKind
+                && ReferenceEquals(now.Decision.Episode?.Run?.CurrentRoom, _askedRoom);
+
             if (byAi)
             {
                 // The advisor itself played this step: clear any stale selection session and never measure AI against itself.
@@ -1810,6 +1955,16 @@ public sealed class AdvisorLoop : IDisposable
                 _activeSelectPrompt = null;
                 _pendingParentToken = null;
                 _pendingParentRewardRef = null;
+                if (awaitingSameRoomProceedTransition)
+                {
+                    _mapUnlockedInRoom = true;
+                    _mapUnlockedRoom = _askedRoom;
+                    _awaitingProceedMap = true;
+                    _awaitingProceedRoom = _askedRoom;
+                    _awaitingProceedKind = _askedKind;
+                    _awaitingProceedUntilMs = nowMs + ProceedTransitionGraceMs;
+                    Log.Info($"[Fit] proceed-await-start kind={_askedKind} serial={askedSerial} step={resolvedStep} f={_askedFloor} byAi=True");
+                }
             }
             else if (fitAction >= 0 && !rewardStillPresent)
             {
@@ -1822,10 +1977,9 @@ public sealed class AdvisorLoop : IDisposable
                     && now.State == ScanState.Ask
                     && now.Decision.Kind == DecisionKind.CardReward;
                 bool openedBackableMapViaProceed = _askedKind != DecisionKind.Map
-                    && fitAction < _asked.Count
-                    && _asked[fitAction].Verb == Verb.Proceed
+                    && matchedProceed
                     && now.State is ScanState.Ask or ScanState.Auto
-                    && now.Decision.Kind == DecisionKind.Map;
+                    && (now.Decision.Kind == DecisionKind.Map || awaitingSameRoomProceedTransition);
 
                 if (openedCancelableSelect)
                 {
@@ -1891,6 +2045,16 @@ public sealed class AdvisorLoop : IDisposable
                         _asked,
                         _askedLabels,
                         replySerial: askedSerial);
+                    if (awaitingSameRoomProceedTransition)
+                    {
+                        _mapUnlockedInRoom = true;
+                        _mapUnlockedRoom = _askedRoom;
+                        _awaitingProceedMap = true;
+                        _awaitingProceedRoom = _askedRoom;
+                        _awaitingProceedKind = _askedKind;
+                        _awaitingProceedUntilMs = nowMs + ProceedTransitionGraceMs;
+                        Log.Info($"[Fit] proceed-await-start kind={_askedKind} serial={askedSerial} step={resolvedStep} f={_askedFloor} byAi=False");
+                    }
                 }
                 else
                 {
@@ -1903,7 +2067,9 @@ public sealed class AdvisorLoop : IDisposable
                         _askedReply,
                         _asked,
                         _askedLabels,
-                        replySerial: askedSerial);
+                        replySerial: askedSerial,
+                        rewardHasOpenPotionSlot: _askedRewardOpenPotionSlot,
+                        rewardHasEctoplasm: _askedRewardHasEctoplasm);
                 }
             }
         }

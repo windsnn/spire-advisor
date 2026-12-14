@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json.Nodes;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Rewards;
 using SpireHost.Driver;
 
 namespace SpireAdvisor.Game;
@@ -182,6 +184,8 @@ public sealed class FitTracker
         public string KindLabel = "";
         public string KindCode = "";
         public int ChosenRow;
+        public bool RewardHasOpenPotionSlot;
+        public bool RewardHasEctoplasm;
         public IReadOnlyList<LegalAction> Actions = Array.Empty<LegalAction>();
         public IReadOnlyList<string> Labels = Array.Empty<string>();
     }
@@ -1056,6 +1060,98 @@ public sealed class FitTracker
         return new CanonicalFrame(merged, rowToCanon, entropyNorm, weight, topIdx, topLabel, topProb);
     }
 
+    private static readonly HashSet<string> s_orderSensitiveRewardRelics = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "BOOK_OF_FIVE_RINGS",
+        "LUCKY_FYSH",
+        "MOLTEN_EGG",
+        "TOXIC_EGG",
+        "FROZEN_EGG",
+        "FRESNEL_LENS",
+        "LAVA_LAMP",
+        "WING_CHARM",
+        "GLITTER",
+        "SILKEN_TRESS",
+        "SILVER_CRUCIBLE",
+        "LASTING_CANDY",
+        "PAELS_WING",
+        "BOWLER_HAT",
+        "DRAGON_FRUIT",
+        "POTION_BELT",
+    };
+
+    private static bool IsOrderSensitiveRewardRelic(RelicModel? relic, bool hasEctoplasm)
+    {
+        if (relic == null)
+        {
+            return false;
+        }
+        string entry = relic.Id.Entry;
+        if (!string.IsNullOrEmpty(entry) && s_orderSensitiveRewardRelics.Contains(entry))
+        {
+            return true;
+        }
+        return !hasEctoplasm && SpireAdvisor.Decisions.Scanner.RelicModifiesGoldGained(relic);
+    }
+
+    private static bool ShouldSkipCommutativeRewardOrder(
+        string kindCode,
+        int chosenRow,
+        int canonIdx,
+        CanonicalFrame frame,
+        IReadOnlyList<LegalAction> actions,
+        bool hasOpenPotionSlot,
+        bool hasEctoplasm,
+        out string? skipReason)
+    {
+        skipReason = null;
+        if (!string.Equals(kindCode, nameof(DecisionKind.Reward), StringComparison.Ordinal))
+        {
+            return false;
+        }
+        if (chosenRow < 0 || chosenRow >= actions.Count || canonIdx == frame.TopIndex)
+        {
+            return false;
+        }
+        LegalAction chosenAct = actions[chosenRow];
+        if (chosenAct.Verb != Verb.ChooseOption || chosenAct.Source.Kind != RefKind.Reward)
+        {
+            return false;
+        }
+        Reward? chosenReward = chosenAct.Source.Reward;
+        bool chosenIndependent = chosenReward is GoldReward or RelicReward
+            || (chosenReward is PotionReward && hasOpenPotionSlot);
+        if (!chosenIndependent)
+        {
+            return false;
+        }
+        int topPrimaryRow = frame.Options[frame.TopIndex].PrimaryRow;
+        if (topPrimaryRow < 0 || topPrimaryRow >= actions.Count)
+        {
+            return false;
+        }
+        LegalAction topAct = actions[topPrimaryRow];
+        if (topAct.Verb != Verb.ChooseOption || topAct.Source.Kind != RefKind.Reward)
+        {
+            return false;
+        }
+        if (chosenReward is not RelicReward)
+        {
+            for (int i = 0; i < actions.Count; i++)
+            {
+                if (actions[i].Verb == Verb.ChooseOption
+                    && actions[i].Source.Kind == RefKind.Reward
+                    && actions[i].Source.Reward is RelicReward rr
+                    && IsOrderSensitiveRewardRelic(rr.Relic, hasEctoplasm))
+                {
+                    return false;
+                }
+            }
+        }
+        skipReason = $"reward-order-commutative(top={frame.TopLabel})";
+        return true;
+    }
+
     /// <summary>
     /// Scores any single-step decision (all combat actions and all non-CardSelect macro actions, as well as instant single-pick CardSelects).
     /// When <paramref name="reply"/> is null because inference is still in flight, reserves a chronological slot keyed by
@@ -1070,7 +1166,9 @@ public sealed class FitTracker
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
         IReadOnlyList<string> labels,
-        long replySerial = 0)
+        long replySerial = 0,
+        bool rewardHasOpenPotionSlot = false,
+        bool rewardHasEctoplasm = false)
     {
         if (chosenRow < 0 || chosenRow >= actions.Count)
         {
@@ -1098,6 +1196,8 @@ public sealed class FitTracker
                     KindLabel = kindLabel,
                     KindCode = kindCode,
                     ChosenRow = chosenRow,
+                    RewardHasOpenPotionSlot = rewardHasOpenPotionSlot,
+                    RewardHasEctoplasm = rewardHasEctoplasm,
                     Actions = new List<LegalAction>(actions),
                     Labels = new List<string>(labels),
                 });
@@ -1110,6 +1210,11 @@ public sealed class FitTracker
         {
             string reason = skipReason ?? $"row-unmapped({chosenRow})";
             Log.Info($"[Fit] skip-step kind={kindCode} floor={floor} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" reason={reason}");
+            return false;
+        }
+        if (ShouldSkipCommutativeRewardOrder(kindCode, chosenRow, canonIdx, frame, actions, rewardHasOpenPotionSlot, rewardHasEctoplasm, out string? rewardSkipReason))
+        {
+            Log.Info($"[Fit] skip-step kind={kindCode} floor={floor} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" reason={rewardSkipReason}");
             return false;
         }
         CanonicalOption chosen = frame.Options[canonIdx];
@@ -1795,11 +1900,18 @@ public sealed class FitTracker
                 CanonicalFrame frame = BuildCanonicalFrame(reply, pending.Actions, pending.Labels, out string? skipReason);
                 if (frame.IsDecision && frame.RowToCanonical.TryGetValue(pending.ChosenRow, out int canonIdx))
                 {
-                    CanonicalOption chosen = frame.Options[canonIdx];
-                    double score = Math.Clamp(chosen.Prob / frame.TopProb, 0.0, 1.0);
-                    double weight = ApplyStrategicWeight(pending.Domain, pending.KindCode, frame.Weight);
-                    PutEntryLocked(pending.Key, pending.Domain, score, weight, pending.Floor, pending.KindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb, pending.Seq > 0 ? pending.Seq : ++_seq);
-                    changed = true;
+                    if (ShouldSkipCommutativeRewardOrder(pending.KindCode, pending.ChosenRow, canonIdx, frame, pending.Actions, pending.RewardHasOpenPotionSlot, pending.RewardHasEctoplasm, out string? rewardSkipReason))
+                    {
+                        Log.Info($"[Fit] pending-step skip key={pending.Key} serial={serial} kind={pending.KindCode} f={pending.Floor} row={pending.ChosenRow} label=\"{SafeLabel(pending.Labels, pending.ChosenRow)}\" reason={rewardSkipReason}");
+                    }
+                    else
+                    {
+                        CanonicalOption chosen = frame.Options[canonIdx];
+                        double score = Math.Clamp(chosen.Prob / frame.TopProb, 0.0, 1.0);
+                        double weight = ApplyStrategicWeight(pending.Domain, pending.KindCode, frame.Weight);
+                        PutEntryLocked(pending.Key, pending.Domain, score, weight, pending.Floor, pending.KindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb, pending.Seq > 0 ? pending.Seq : ++_seq);
+                        changed = true;
+                    }
                 }
                 else
                 {

@@ -114,7 +114,7 @@ public sealed class Scanner
 
     private static readonly Dictionary<Type, bool> s_modifiesGoldCache = new Dictionary<Type, bool>();
 
-    private static bool RelicModifiesGoldGained(RelicModel relic)
+    internal static bool RelicModifiesGoldGained(RelicModel relic)
     {
         Type t = relic.GetType();
         if (s_modifiesGoldCache.TryGetValue(t, out bool cached))
@@ -311,9 +311,8 @@ public sealed class Scanner
             {
                 if ((d.Actions[i].Flags & ActionFlags.AutoGold) != 0)
                 {
-                    r.State = ScanState.Auto;
                     r.AutoIndex = i;
-                    return r;
+                    break;
                 }
             }
         }
