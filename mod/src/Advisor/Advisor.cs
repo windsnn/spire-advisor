@@ -328,7 +328,11 @@ public sealed class AdvisorLoop : IDisposable
         _topBarWinRate.Sync(IsInSoloRun());
         UpdateHeaderModel();
         UpdateMismatchWarning();
-        if (_shownState is ScanState.NoRun or ScanState.Multiplayer)
+        if (_shownState == ScanState.RunEnded)
+        {
+            RenderRunEndedHud();
+        }
+        else if (_shownState is ScanState.NoRun or ScanState.Multiplayer)
         {
             if (_shownState == ScanState.Multiplayer)
             {
@@ -1342,7 +1346,7 @@ public sealed class AdvisorLoop : IDisposable
     {
         ScanGeneration++;
         ScanResult r = _scanner.Scan(allowExecutingAction);
-        if ((fromPreInput || allowExecutingAction != null) && r.State is ScanState.NoRun or ScanState.Multiplayer or ScanState.Busy)
+        if ((fromPreInput || allowExecutingAction != null) && r.State is ScanState.NoRun or ScanState.RunEnded or ScanState.Multiplayer or ScanState.Busy)
         {
             return;
         }
@@ -1351,6 +1355,15 @@ public sealed class AdvisorLoop : IDisposable
         if (!_askedOpen && _activeSelectPrompt != null && !_activeSelectPrompt.IsOpen)
         {
             FinalizeActiveCardSelectIfClosed();
+        }
+        if (r.State == ScanState.RunEnded)
+        {
+            ResetRunState();
+            _shownState = ScanState.RunEnded;
+            _shownKind = DecisionKind.None;
+            _marks.Clear();
+            RenderRunEndedHud();
+            return;
         }
         if (r.State is ScanState.NoRun or ScanState.Multiplayer)
         {
@@ -2380,7 +2393,7 @@ public sealed class AdvisorLoop : IDisposable
             PotionStash.SyncRun(null);
             return;
         }
-        if (run.Players.Count != 1 || scan.State is ScanState.NoRun or ScanState.Multiplayer)
+        if (run.Players.Count != 1 || scan.State is ScanState.NoRun or ScanState.RunEnded or ScanState.Multiplayer)
         {
             return;
         }
@@ -2939,8 +2952,44 @@ public sealed class AdvisorLoop : IDisposable
         }
     }
 
+    private void RenderRunEndedHud()
+    {
+        UpdateHeaderModel();
+        UpdateMismatchWarning();
+        if (!_client.Connected)
+        {
+            ConnectionStatus(null);
+        }
+        else
+        {
+            string endedText = Labels.Chinese ? "对局已结束" : "Run ended";
+            _hud.SetStatus(!string.IsNullOrEmpty(_autoPlayWarning) ? _autoPlayWarning : endedText);
+            _hud.SetQuickActions(null);
+        }
+        _hud.SetContext("");
+        _hud.ClearRows();
+        _hud.SetMetrics(
+            pwin: null,
+            value: null,
+            hpPred: null,
+            floors: null,
+            ms: null,
+            curHp: null,
+            maxHp: null,
+            fitRate: _cfg.ShowFitRate ? _fit.SyncRate : null,
+            fitTooltip: _cfg.ShowFitRate ? FitTooltip() : null,
+            combatFitRate: _cfg.ShowFitRate ? _fit.CombatSyncRate : null,
+            macroFitRate: _cfg.ShowFitRate ? _fit.MacroSyncRate : null,
+            detailedFit: _cfg.ShowDetailedFit);
+    }
+
     private void Render()
     {
+        if (_shownState == ScanState.RunEnded)
+        {
+            RenderRunEndedHud();
+            return;
+        }
         UpdateHeaderModel();
         UpdateMismatchWarning();
         if (_shownState is ScanState.NoRun or ScanState.Multiplayer)

@@ -416,7 +416,7 @@ public sealed class AutoPlay
         }
 
         ScanResult? scan = loop.LastScan;
-        if (scan == null || scan.State is ScanState.NoRun or ScanState.Multiplayer or ScanState.Busy)
+        if (scan == null || scan.State is ScanState.NoRun or ScanState.RunEnded or ScanState.Multiplayer or ScanState.Busy)
         {
             _pendingSig = 0;
             return;

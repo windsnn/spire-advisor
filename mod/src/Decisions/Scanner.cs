@@ -32,8 +32,11 @@ namespace SpireAdvisor.Decisions;
 
 public enum ScanState
 {
-    /// <summary>No run, game over, main menu.</summary>
+    /// <summary>No run, main menu.</summary>
     NoRun,
+
+    /// <summary>The run has ended (game over / victory screen) before returning to the main menu.</summary>
+    RunEnded,
 
     /// <summary>A run with more than one player: not supported.</summary>
     Multiplayer,
@@ -233,7 +236,7 @@ public sealed class Scanner
         }
         if (rm.HasRunEnded || NOverlayStack.Instance?.Peek() is NGameOverScreen)
         {
-            r.State = ScanState.NoRun;
+            r.State = ScanState.RunEnded;
             r.Note = "game over";
             return r;
         }
