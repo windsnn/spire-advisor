@@ -124,9 +124,65 @@ public static class InputLog
         try { BeforeInput?.Invoke(); } catch { }
         if (Events.Count < 64)
         {
-            Events.Add(new InputEvent { Verb = verb, Source = source, Target = target, Index = index });
+            InputEvent ev = new InputEvent { Verb = verb, Source = source, Target = target, Index = index };
+            Events.Add(ev);
+            Log.Info($"[Fit] input +{FormatEvent(ev)} events={Events.Count}");
         }
         try { AfterInput?.Invoke(); } catch { }
+    }
+
+    public static string FormatEvent(in InputEvent ev)
+    {
+        string src = DescribeObject(ev.Source);
+        string tgt = DescribeObject(ev.Target);
+        return tgt == "-"
+            ? $"{ev.Verb}({src},#{ev.Index})"
+            : $"{ev.Verb}({src}->{tgt},#{ev.Index})";
+    }
+
+    public static string FormatEvents(IReadOnlyList<InputEvent> events)
+    {
+        if (events.Count == 0)
+        {
+            return "";
+        }
+        if (events.Count == 1)
+        {
+            return FormatEvent(events[0]);
+        }
+        string[] parts = new string[events.Count];
+        for (int i = 0; i < events.Count; i++)
+        {
+            parts[i] = FormatEvent(events[i]);
+        }
+        return string.Join(", ", parts);
+    }
+
+    private static string DescribeObject(object? obj)
+    {
+        if (obj == null)
+        {
+            return "-";
+        }
+        try
+        {
+            return obj switch
+            {
+                CardModel c => c.Id?.Entry ?? "Card",
+                RelicModel r => r.Id?.Entry ?? "Relic",
+                Creature cr => cr.Name ?? "Creature",
+                Type t => t.Name,
+                Reward rw => rw.GetType().Name,
+                MerchantEntry me => me.GetType().Name,
+                EventOption eo => eo.TextKey ?? "EventOption",
+                CrystalSphereCell cell => $"Cell({cell.X},{cell.Y})",
+                _ => obj.GetType().Name,
+            };
+        }
+        catch
+        {
+            return obj.GetType().Name;
+        }
     }
 
     public static bool TryEventFromGameAction(GameAction action, out InputEvent ev)
@@ -273,28 +329,34 @@ public static class InputLog
     }
 
     /// <summary>Drops stale no-op events that do not match any legal action of the unchanged asked frame.</summary>
-    public static void PruneUnmatched(List<LegalAction> actions)
+    public static int PruneUnmatched(List<LegalAction> actions)
     {
+        int removed = 0;
         for (int i = Events.Count - 1; i >= 0; i--)
         {
             if (MatchOne(actions, Events[i]) < 0)
             {
                 Events.RemoveAt(i);
+                removed++;
             }
         }
+        return removed;
     }
 
     /// <summary>Drops transient "Abandon Run -> No" dismissal events after returning from the held confirm popup.</summary>
-    public static void PruneConfirmCancelEvents()
+    public static int PruneConfirmCancelEvents()
     {
+        int removed = 0;
         for (int i = Events.Count - 1; i >= 0; i--)
         {
             InputEvent e = Events[i];
             if (e.Verb == Verb.ChooseOption && e.Source is Type t && t == typeof(ConfirmContext) && e.Index == 0)
             {
                 Events.RemoveAt(i);
+                removed++;
             }
         }
+        return removed;
     }
 
     /// <summary>

@@ -475,6 +475,10 @@ public sealed class AdvisorLoop : IDisposable
 
     private void InvalidateAskedState(bool clearCardSelect, bool keepMapPeek = false)
     {
+        if (_askedOpen || _executingCombatEvent.HasValue)
+        {
+            Log.Info($"[Fit] invalidate-asked kind={_askedKind} serial={_askedSerial} step={_askedStep} f={_askedFloor} clearSelect={clearCardSelect} keepMapPeek={keepMapPeek} events={InputLog.Events.Count}");
+        }
         Game.Assist.CancelPending();
         _askedOpen = false;
         _askedHash = 0;
@@ -1094,14 +1098,20 @@ public sealed class AdvisorLoop : IDisposable
 
         void OnDispatch()
         {
-            if ((_askedOpen && _askedHash == targetHash && _askedStep == targetStep)
-                || (targetPrompt != null && ReferenceEquals(_activeSelectPrompt, targetPrompt)))
+            bool matchedAsked = _askedOpen && _askedHash == targetHash && _askedStep == targetStep;
+            bool matchedSelect = targetPrompt != null && ReferenceEquals(_activeSelectPrompt, targetPrompt);
+            if (matchedAsked || matchedSelect)
             {
                 _askedByAi = true;
                 if (targetPrompt != null)
                 {
                     _fit.MarkCardSelectAiTainted(targetPrompt);
                 }
+                Log.Info($"[Fit] ai-dispatch row={row} label=\"{Labels.Of(d, row)}\" kind={d.Kind} serial={_askedSerial} step={_askedStep} matchedAsked={matchedAsked} matchedSelect={matchedSelect}");
+            }
+            else
+            {
+                Log.Info($"[Fit] ai-dispatch-miss row={row} kind={d.Kind} targetStep={targetStep} curOpen={_askedOpen} curStep={_askedStep} curSerial={_askedSerial}");
             }
         }
 
@@ -1265,6 +1275,7 @@ public sealed class AdvisorLoop : IDisposable
         {
             _executingCombatEvent = ev;
             _executingCombatAction = action;
+            Log.Info($"[Fit] combat-exec arm {InputLog.FormatEvent(ev)} serial={_askedSerial} step={_askedStep} f={_askedFloor} action={action.GetType().Name}");
         }
     }
 
@@ -1275,6 +1286,8 @@ public sealed class AdvisorLoop : IDisposable
             _executingCombatAction = null;
             if (action.State != GameActionState.Finished)
             {
+                string evStr = _executingCombatEvent.HasValue ? InputLog.FormatEvent(_executingCombatEvent.Value) : "none";
+                Log.Info($"[Fit] combat-exec abort state={action.State} ev={evStr} serial={_askedSerial} step={_askedStep} clearedEvents={InputLog.Events.Count}");
                 _executingCombatEvent = null;
                 InputLog.Events.Clear();
             }
@@ -1363,7 +1376,11 @@ public sealed class AdvisorLoop : IDisposable
         }
         if (_heldConfirmPopup && d.Kind != DecisionKind.Confirm)
         {
-            InputLog.PruneConfirmCancelEvents();
+            int pruned = InputLog.PruneConfirmCancelEvents();
+            if (pruned > 0)
+            {
+                Log.Info($"[Fit] input prune-confirm-cancel removed={pruned}");
+            }
             _heldConfirmPopup = false;
         }
         object? currentRoom = d.Episode?.Run?.CurrentRoom;
@@ -1453,7 +1470,11 @@ public sealed class AdvisorLoop : IDisposable
             }
             else if (_askedOpen && _shownState == ScanState.Ask && !_shownMapPeek && InputLog.Events.Count > 0)
             {
-                InputLog.PruneUnmatched(_asked);
+                int pruned = InputLog.PruneUnmatched(_asked);
+                if (pruned > 0)
+                {
+                    Log.Info($"[Fit] input prune-unmatched removed={pruned} remaining={InputLog.Events.Count} kind={_askedKind} step={_askedStep}");
+                }
             }
             ConnectionStatus(null);
             UpdateMismatchWarning();
@@ -1477,6 +1498,10 @@ public sealed class AdvisorLoop : IDisposable
         }
         bool returnToAsked = r.State == ScanState.Ask && !isMapPeek && _askedOpen && hash == _askedHash && InputLog.Events.Count == 0;
         bool holdAsked = uiConfirmHold || isMapPeek || returnToAsked;
+        if (holdAsked && _askedOpen)
+        {
+            Log.Info($"[Fit] hold-asked kind={_askedKind} serial={_askedSerial} step={_askedStep} uiConfirm={uiConfirmHold} mapPeek={isMapPeek} returnToAsked={returnToAsked} next={r.State}/{d.Kind}");
+        }
         if (returnToAsked && _askedStep > 0 && encodedStep != _askedStep)
         {
             frame = _frames.Encode(d, episode, _askedStep, _autoSteps);
@@ -1606,7 +1631,8 @@ public sealed class AdvisorLoop : IDisposable
         {
             _nextScan = nowMs + _cfg.ScanIntervalMs;
         }
-        Log.Info($"decision #{_serial} {r.State} {d.Kind} actions={d.Actions.Count} prev={loggedPrev} peek={!advanceAsk} encode={_encodeMs:0.00}ms bytes={frame.Length}");
+        string preTag = fromPreInput ? (allowExecutingAction != null ? " execPre=True" : " preInput=True") : "";
+        Log.Info($"decision #{_serial} {r.State} {d.Kind} f={d.Episode?.Run?.TotalFloor ?? 0} step={(advanceAsk ? _step : encodedStep)} actions={d.Actions.Count} prev={loggedPrev} peek={!advanceAsk}{preTag} encode={_encodeMs:0.00}ms bytes={frame.Length}");
         ConnectionStatus(null);
         Render();
     }
@@ -1635,41 +1661,52 @@ public sealed class AdvisorLoop : IDisposable
         bool isBundle = _askedKind == DecisionKind.Bundle && _askedBundleTask != null;
         int action;
         int fitAction;
+        string matchSrc;
+        string evDesc = resolvedCombatEv.HasValue ? InputLog.FormatEvent(resolvedCombatEv.Value) : InputLog.FormatEvents(InputLog.Events);
         if (isSelect)
         {
             action = SelectionStep(now);
             fitAction = action;
+            matchSrc = "select";
         }
         else if (isCardReward)
         {
             action = CardRewardStep();
             fitAction = action;
+            matchSrc = "cardReward";
         }
         else if (isBundle)
         {
             action = BundleStep();
             fitAction = action;
+            matchSrc = "bundle";
         }
         else if (_cfg.PreciseFitCapture && _askedKind == DecisionKind.Combat && resolvedCombatEv.HasValue)
         {
             _singleCombatEvent.Clear();
             _singleCombatEvent.Add(resolvedCombatEv.Value);
             action = InputLog.MatchDetailed(_asked, _singleCombatEvent, out fitAction);
+            matchSrc = "combatExec";
         }
         else if (_cfg.PreciseFitCapture)
         {
             action = InputLog.MatchDetailed(_asked, InputLog.Events, out fitAction);
+            matchSrc = "precise";
         }
         else
         {
             action = InputLog.Match(_asked, InputLog.Events);
             fitAction = action;
+            matchSrc = "match";
         }
         InputLog.Events.Clear();
         _prevAction = action;
         _prevStepId = action >= 0 ? resolvedStep : -1;
         bool byAi = _askedByAi;
         _askedByAi = false;
+        int loggedRow = fitAction >= 0 ? fitAction : action;
+        string loggedLabel = loggedRow >= 0 && loggedRow < _askedLabels.Count ? _askedLabels[loggedRow] : ("#" + loggedRow);
+        Log.Info($"[Fit] resolve serial={askedSerial} step={resolvedStep} f={_askedFloor} {_askedKind}->{now.State}/{now.Decision.Kind} src={matchSrc} act={action} fit={fitAction} label=\"{loggedLabel}\" byAi={byAi} hasReply={_askedReply != null} events=[{evDesc}]");
         if (isSelect)
         {
             bool cancelledBackToParent = !byAi
@@ -1759,6 +1796,7 @@ public sealed class AdvisorLoop : IDisposable
                 else if (now.Decision.Kind != DecisionKind.Map)
                 {
                     // Closed map back to Reward / Shop / Rest / Event without travelling: cancel staged Proceed and reset CycleBan.
+                    Log.Info($"[Fit] map-close-no-travel serial={askedSerial} step={resolvedStep} next={now.Decision.Kind}");
                     _fit.CancelPendingProceed();
                     _prevAction = -1;
                     _prevStepId = -1;
@@ -2481,6 +2519,10 @@ public sealed class AdvisorLoop : IDisposable
             }
             if (serial != _serial)
             {
+                if (!ok)
+                {
+                    Log.Warn($"[Fit] stale-reply-error serial={serial} curSerial={_serial} err={(string?)reply["error"]}");
+                }
                 continue;
             }
             if (!ok)

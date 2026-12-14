@@ -179,6 +179,23 @@ public sealed class Scanner
             {
                 DrawKnowledgeTracker.ResetTransientState();
             }
+            ulong seed = 0;
+            int floor = 0;
+            int act = 0;
+            int visited = -1;
+            string roomName = "null";
+            bool preFinished = false;
+            try
+            {
+                seed = run.Rng.Seed;
+                floor = run.TotalFloor;
+                act = run.CurrentActIndex;
+                visited = run.VisitedMapCoords?.Count ?? -1;
+                roomName = run.CurrentRoom?.GetType().Name ?? "null";
+                preFinished = run.CurrentRoom?.IsPreFinished ?? false;
+            }
+            catch { }
+            Log.Info($"[Fit] episode={Episode} attached seed={seed} f={floor} act={act} visited={visited} room={roomName} pre={preFinished} fromHook={fromHook}");
         }
         return Context;
     }

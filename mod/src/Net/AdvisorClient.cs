@@ -71,6 +71,7 @@ public sealed class AdvisorClient : IDisposable
         PreciseQueueMode = enabled;
         if (!enabled)
         {
+            int flushed = 0;
             lock (_lock)
             {
                 if (_askQueue.Count > 0)
@@ -79,12 +80,17 @@ public sealed class AdvisorClient : IDisposable
                     while (_askQueue.Count > 0)
                     {
                         last = _askQueue.Dequeue();
+                        flushed++;
                     }
                     if (_pendingPeek == null && last != null)
                     {
                         _pendingPeek = last;
                     }
                 }
+            }
+            if (flushed > 0)
+            {
+                Log.Info($"[Fit] net precise=OFF flushed askQueue={flushed}");
             }
         }
     }
@@ -93,10 +99,13 @@ public sealed class AdvisorClient : IDisposable
     {
         if (_stop) return;
         bool precise = PreciseQueueMode;
+        long droppedSerial = 0;
+        int clearedAsk = 0;
         lock (_lock)
         {
             if (!precise)
             {
+                clearedAsk = _askQueue.Count;
                 _askQueue.Clear();
                 _pendingPeek = r;
             }
@@ -109,10 +118,18 @@ public sealed class AdvisorClient : IDisposable
                 _pendingPeek = null;
                 while (_askQueue.Count >= MaxAskQueue)
                 {
-                    _askQueue.Dequeue();
+                    droppedSerial = _askQueue.Dequeue().Serial;
                 }
                 _askQueue.Enqueue(r);
             }
+        }
+        if (clearedAsk > 0)
+        {
+            Log.Info($"[Fit] net non-precise cleared askQueue={clearedAsk} before serial={r.Serial}");
+        }
+        if (droppedSerial > 0)
+        {
+            Log.Warn($"[Fit] net AskQueue overflow (max={MaxAskQueue}), dropped serial={droppedSerial}");
         }
         try { _wake.Set(); } catch (ObjectDisposedException) { }
     }
@@ -227,13 +244,21 @@ public sealed class AdvisorClient : IDisposable
 
                     // Discard stale pre-connect inference and control requests so CheckReconnect() always
                     // applies Hello's reset_flags and re-syncs saved model selection cleanly.
+                    int droppedAsk = 0;
+                    int droppedReplies = 0;
                     lock (_lock)
                     {
+                        droppedAsk = _askQueue.Count;
+                        droppedReplies = _replies.Count;
                         _askQueue.Clear();
                         _pendingPeek = null;
                         _replies.Clear();
                         _controlQueue.Clear();
                         _controlReplies.Clear();
+                    }
+                    if (droppedAsk > 0 || droppedReplies > 0)
+                    {
+                        Log.Info($"[Fit] net connect-clear askQueue={droppedAsk} replies={droppedReplies}");
                     }
 
                     // Publish Hello and Connected BEFORE incrementing ConnectGeneration (full memory barrier)
@@ -275,6 +300,7 @@ public sealed class AdvisorClient : IDisposable
                             continue;
                         }
                         JsonObject reply = Exchange(s, r.Header, r.Frame);
+                        long droppedReplySerial = 0;
                         lock (_lock)
                         {
                             if (isControl)
@@ -285,10 +311,14 @@ public sealed class AdvisorClient : IDisposable
                             {
                                 while (_replies.Count >= MaxReplyQueue)
                                 {
-                                    _replies.Dequeue();
+                                    droppedReplySerial = _replies.Dequeue().Serial;
                                 }
                                 _replies.Enqueue((r.Serial, reply));
                             }
+                        }
+                        if (droppedReplySerial > 0)
+                        {
+                            Log.Warn($"[Fit] net ReplyQueue overflow (max={MaxReplyQueue}), dropped serial={droppedReplySerial}");
                         }
                     }
                 }

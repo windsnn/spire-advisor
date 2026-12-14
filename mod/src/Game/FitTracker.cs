@@ -416,6 +416,9 @@ public sealed class FitTracker
 
             if (seed != _seed)
             {
+                int prevEntries = _entries.Count;
+                int prevPending = _pendingReplies.Count;
+                int prevSelect = _pendingCardSelectCommits.Count;
                 _seed = seed;
                 ClearLocked();
                 _lastFloor = 0;
@@ -425,16 +428,26 @@ public sealed class FitTracker
                 _lastPreFinished = false;
                 _lastRunToken = runToken;
                 reloaded = false;
+                if (seed != 0 || prevEntries > 0 || prevPending > 0 || prevSelect > 0)
+                {
+                    Log.Info($"[Fit] sync seed-change seed={seed} ep={episode} cleared=(entries={prevEntries},pending={prevPending},select={prevSelect})");
+                }
             }
             if (floor <= 0)
             {
                 if (reloaded)
                 {
+                    int prevEntries = _entries.Count;
+                    int prevPending = _pendingReplies.Count;
                     ClearLocked();
                     _lastFloor = 0;
                     _lastCombatRound = 0;
                     _lastCombatToken = null;
                     _lastPreFinished = false;
+                    if (prevEntries > 0 || prevPending > 0)
+                    {
+                        Log.Info($"[Fit] sync floor0-reset floor={floor} ep={episode} runChanged={runInstanceChanged} epChanged={episodeChanged} cleared=(entries={prevEntries},pending={prevPending})");
+                    }
                 }
                 _lastEpisode = episode;
                 if (runToken != null)
@@ -467,29 +480,36 @@ public sealed class FitTracker
             {
                 if (hasCheckpoint)
                 {
-                    PruneAfterSeqLocked(checkpoint.Seq, floor);
+                    var (pe, pp, ps) = PruneAfterSeqLocked(checkpoint.Seq, floor);
                     _cardSelect = null;
                     _pendingParent = null;
                     _pendingProceed = null;
                     _deferredRewardSkips.Clear();
+                    Log.Info($"[Fit] sync reload-checkpoint act={actIndex} visited={visitedCount} pre={isPreFinished} floor={floor} cpFloor={checkpoint.Floor} cpSeq={checkpoint.Seq} pruned=(entries={pe},pending={pp},select={ps}) remaining={_entries.Count}");
                 }
                 else if (floorMovedBack || (floor <= _lastFloor && HasEntriesAtOrAboveFloorLocked(floor)))
                 {
-                    PruneAtOrAboveFloorLocked(floor, preserveCombatAtFloor: isPreFinished && isPreFinishedCombat);
+                    var (pe, pp, ps) = PruneAtOrAboveFloorLocked(floor, preserveCombatAtFloor: isPreFinished && isPreFinishedCombat);
                     _cardSelect = null;
                     _pendingParent = null;
                     _pendingProceed = null;
                     _deferredRewardSkips.Clear();
+                    Log.Info($"[Fit] sync reload-fallback act={actIndex} visited={visitedCount} pre={isPreFinished} preCombat={isPreFinishedCombat} floor={floor} lastFloor={_lastFloor} pruned=(entries={pe},pending={pp},select={ps}) remaining={_entries.Count}");
+                }
+                else
+                {
+                    Log.Info($"[Fit] sync reload-noop act={actIndex} visited={visitedCount} pre={isPreFinished} floor={floor} lastFloor={_lastFloor} entries={_entries.Count}");
                 }
                 _lastPreFinished = isPreFinished;
             }
             else if (floorMovedBack || combatRolledBack)
             {
-                PruneAtOrAboveFloorLocked(floor);
+                var (pe, pp, ps) = PruneAtOrAboveFloorLocked(floor);
                 _cardSelect = null;
                 _pendingParent = null;
                 _pendingProceed = null;
                 _deferredRewardSkips.Clear();
+                Log.Info($"[Fit] sync rollback floor={floor} lastFloor={_lastFloor} round={combatRound} lastRound={_lastCombatRound} pruned=(entries={pe},pending={pp},select={ps}) remaining={_entries.Count}");
             }
 
             if (!isPreFinished)
@@ -528,12 +548,14 @@ public sealed class FitTracker
                 if (!_checkpoints.ContainsKey(key))
                 {
                     _checkpoints[key] = new SaveCheckpoint(_seq, floor);
+                    Log.Info($"[Fit] checkpoint save act={actIndex} visited={visitedCount} pre=False floor={floor} seq={_seq} entries={_entries.Count}");
                 }
             }
             else if (!_lastPreFinished || !_checkpoints.ContainsKey(key))
             {
                 _lastPreFinished = true;
                 _checkpoints[key] = new SaveCheckpoint(_seq, floor);
+                Log.Info($"[Fit] checkpoint save act={actIndex} visited={visitedCount} pre=True floor={floor} seq={_seq} entries={_entries.Count}");
             }
         }
     }
@@ -542,6 +564,10 @@ public sealed class FitTracker
     {
         lock (_lock)
         {
+            if (_entries.Count > 0 || _pendingReplies.Count > 0 || _pendingCardSelectCommits.Count > 0 || _checkpoints.Count > 0)
+            {
+                Log.Info($"[Fit] reset cleared=(entries={_entries.Count},pending={_pendingReplies.Count},select={_pendingCardSelectCommits.Count},cp={_checkpoints.Count})");
+            }
             ClearLocked();
             _seed = 0;
             _lastFloor = 0;
@@ -560,6 +586,10 @@ public sealed class FitTracker
     {
         lock (_lock)
         {
+            if (_cardSelect != null || _pendingParent != null)
+            {
+                Log.Info($"[Fit] clear-pending-cardselect hadSelect={_cardSelect != null} hadParent={_pendingParent != null}");
+            }
             _cardSelect = null;
             _pendingParent = null;
         }
@@ -569,6 +599,10 @@ public sealed class FitTracker
     {
         lock (_lock)
         {
+            if (_cardSelect != null || _pendingParent != null || _pendingProceed != null || _deferredRewardSkips.Count > 0)
+            {
+                Log.Info($"[Fit] clear-all-pending select={_cardSelect != null} parent={_pendingParent != null} proceed={_pendingProceed != null} rewardSkips={_deferredRewardSkips.Count}");
+            }
             _cardSelect = null;
             _pendingParent = null;
             _pendingProceed = null;
@@ -596,6 +630,7 @@ public sealed class FitTracker
         lock (_lock)
         {
             _pendingParent = MakeStagedStep(++_seq, promptToken, rewardRef, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial);
+            Log.Info($"[Fit] stage-parent seq={_seq} token={promptToken.GetType().Name} domain={domain} floor={floor} kind={kindCode} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" hasReply={reply != null} serial={replySerial}");
         }
     }
 
@@ -636,6 +671,7 @@ public sealed class FitTracker
     {
         if (step.ChosenRow < 0)
         {
+            Log.Info($"[Fit] skip-staged kind={step.KindCode} floor={step.Floor} seq={step.Seq} reason=negative-row({step.ChosenRow})");
             return;
         }
         long seq = step.Seq > 0 ? step.Seq : ++_seq;
@@ -657,12 +693,19 @@ public sealed class FitTracker
                     Actions = step.Actions,
                     Labels = step.Labels,
                 });
+                Log.Info($"[Fit] staged->pending key={pendingKey} serial={step.ReplySerial} seq={seq} kind={step.KindCode} floor={step.Floor} row={step.ChosenRow} label=\"{SafeLabel(step.Labels, step.ChosenRow)}\"");
+            }
+            else
+            {
+                Log.Info($"[Fit] skip-staged kind={step.KindCode} floor={step.Floor} seq={seq} row={step.ChosenRow} reason=no-reply-no-serial");
             }
             return;
         }
-        CanonicalFrame frame = BuildCanonicalFrame(step.Reply, step.Actions, step.Labels);
+        CanonicalFrame frame = BuildCanonicalFrame(step.Reply, step.Actions, step.Labels, out string? skipReason);
         if (!frame.IsDecision || !frame.RowToCanonical.TryGetValue(step.ChosenRow, out int canonIdx))
         {
+            string reason = skipReason ?? $"row-unmapped({step.ChosenRow})";
+            Log.Info($"[Fit] skip-staged kind={step.KindCode} floor={step.Floor} seq={seq} row={step.ChosenRow} label=\"{SafeLabel(step.Labels, step.ChosenRow)}\" reason={reason}");
             return;
         }
         CanonicalOption chosen = frame.Options[canonIdx];
@@ -680,6 +723,7 @@ public sealed class FitTracker
             {
                 StagedStep parent = _pendingParent;
                 _pendingParent = null;
+                Log.Info($"[Fit] commit-parent token={promptToken.GetType().Name} seq={parent.Seq} kind={parent.KindCode} floor={parent.Floor}");
                 CommitStagedStepLocked(parent);
             }
         }
@@ -691,6 +735,7 @@ public sealed class FitTracker
         {
             if (_pendingParent != null && ReferenceEquals(_pendingParent.PromptToken, promptToken))
             {
+                Log.Info($"[Fit] cancel-parent token={promptToken.GetType().Name} seq={_pendingParent.Seq} kind={_pendingParent.KindCode} floor={_pendingParent.Floor}");
                 _pendingParent = null;
             }
         }
@@ -722,13 +767,16 @@ public sealed class FitTracker
                 {
                     if (offerHash != 0 && _deferredRewardSkips[i].OfferHash == offerHash)
                     {
+                        Log.Info($"[Fit] dedupe-reward-skip floor={floor} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" offer=0x{offerHash:X}");
                         return;
                     }
                     _deferredRewardSkips[i] = step;
+                    Log.Info($"[Fit] update-reward-skip seq={step.Seq} floor={floor} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" offer=0x{offerHash:X} hasReply={reply != null} serial={replySerial}");
                     return;
                 }
             }
             _deferredRewardSkips.Add(step);
+            Log.Info($"[Fit] stage-reward-skip seq={step.Seq} floor={floor} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" offer=0x{offerHash:X} hasReply={reply != null} serial={replySerial} count={_deferredRewardSkips.Count}");
         }
     }
 
@@ -740,12 +788,18 @@ public sealed class FitTracker
         }
         lock (_lock)
         {
+            int removed = 0;
             for (int i = _deferredRewardSkips.Count - 1; i >= 0; i--)
             {
                 if (ReferenceEquals(_deferredRewardSkips[i].RewardRef, rewardRef))
                 {
                     _deferredRewardSkips.RemoveAt(i);
+                    removed++;
                 }
+            }
+            if (removed > 0)
+            {
+                Log.Info($"[Fit] remove-reward-skip removed={removed} remaining={_deferredRewardSkips.Count}");
             }
         }
     }
@@ -767,6 +821,7 @@ public sealed class FitTracker
         lock (_lock)
         {
             _pendingProceed = MakeStagedStep(++_seq, null, null, domain, floor, kindLabel, kindCode, chosenRow, reply, actions, labels, replySerial);
+            Log.Info($"[Fit] stage-proceed seq={_pendingProceed.Seq} domain={domain} floor={floor} kind={kindCode} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" hasReply={reply != null} serial={replySerial}");
         }
     }
 
@@ -774,6 +829,12 @@ public sealed class FitTracker
     {
         lock (_lock)
         {
+            bool hasProc = _pendingProceed != null;
+            int skips = _deferredRewardSkips.Count;
+            if (hasProc || skips > 0)
+            {
+                Log.Info($"[Fit] commit-proceed-and-skips hasProceed={hasProc} rewardSkips={skips}");
+            }
             if (_pendingProceed != null)
             {
                 StagedStep proc = _pendingProceed;
@@ -795,7 +856,11 @@ public sealed class FitTracker
     {
         lock (_lock)
         {
-            _pendingProceed = null;
+            if (_pendingProceed != null)
+            {
+                Log.Info($"[Fit] cancel-proceed seq={_pendingProceed.Seq} kind={_pendingProceed.KindCode} floor={_pendingProceed.Floor}");
+                _pendingProceed = null;
+            }
         }
     }
 
@@ -806,6 +871,7 @@ public sealed class FitTracker
             if (_cardSelect != null && ReferenceEquals(_cardSelect.Token, promptToken))
             {
                 _cardSelect.TaintedByAi = true;
+                Log.Info($"[Fit] card-select ai-tainted token={promptToken.GetType().Name} seq={_cardSelect.Seq}");
             }
         }
     }
@@ -818,9 +884,18 @@ public sealed class FitTracker
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
         IReadOnlyList<string> labels)
+        => BuildCanonicalFrame(reply, actions, labels, out _);
+
+    public static CanonicalFrame BuildCanonicalFrame(
+        JsonObject? reply,
+        IReadOnlyList<LegalAction> actions,
+        IReadOnlyList<string> labels,
+        out string? skipReason)
     {
+        skipReason = null;
         if (reply?["actions"] is not JsonArray acts || acts.Count == 0 || actions.Count == 0)
         {
+            skipReason = reply == null ? "null-reply" : $"empty-actions(replyActs={(reply["actions"] as JsonArray)?.Count ?? -1},legal={actions.Count})";
             return default;
         }
 
@@ -863,6 +938,7 @@ public sealed class FitTracker
 
         if (raw.Count <= 1)
         {
+            skipReason = $"unbanned<=1(raw={raw.Count},acts={acts.Count})";
             return default;
         }
 
@@ -879,6 +955,7 @@ public sealed class FitTracker
             }
             if (expSum <= 1e-12 || !double.IsFinite(expSum))
             {
+                skipReason = "poison-lethal-bad-expsum";
                 return default;
             }
             for (int i = 0; i < raw.Count; i++)
@@ -927,6 +1004,7 @@ public sealed class FitTracker
 
         if (merged.Count <= 1)
         {
+            skipReason = $"collapsed<=1(raw={raw.Count},merged={merged.Count})";
             return default;
         }
 
@@ -937,6 +1015,7 @@ public sealed class FitTracker
         }
         if (totalProb <= 1e-12 || !double.IsFinite(totalProb))
         {
+            skipReason = $"bad-total-prob({totalProb})";
             return default;
         }
         if (Math.Abs(totalProb - 1.0) > 1e-6)
@@ -968,6 +1047,7 @@ public sealed class FitTracker
         }
         if (topProb <= 0.0)
         {
+            skipReason = "top-prob<=0";
             return default;
         }
 
@@ -994,20 +1074,23 @@ public sealed class FitTracker
     {
         if (chosenRow < 0 || chosenRow >= actions.Count)
         {
+            Log.Info($"[Fit] skip-step kind={kindCode} floor={floor} row={chosenRow}/{actions.Count} reason=invalid-row");
             return false;
         }
         if (reply == null)
         {
             if (replySerial <= 0)
             {
+                Log.Info($"[Fit] skip-step kind={kindCode} floor={floor} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" reason=no-reply-no-serial");
                 return false;
             }
             lock (_lock)
             {
                 string key = NextKeyLocked(domain, kindCode, floor);
+                long seq = ++_seq;
                 EnqueuePendingReplyLocked(new PendingReplyEntry
                 {
-                    Seq = ++_seq,
+                    Seq = seq,
                     Key = key,
                     Serial = replySerial,
                     Domain = domain,
@@ -1018,12 +1101,15 @@ public sealed class FitTracker
                     Actions = new List<LegalAction>(actions),
                     Labels = new List<string>(labels),
                 });
+                Log.Info($"[Fit] pending-step key={key} serial={replySerial} seq={seq} domain={domain} floor={floor} kind={kindCode} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\"");
             }
             return true;
         }
-        CanonicalFrame frame = BuildCanonicalFrame(reply, actions, labels);
+        CanonicalFrame frame = BuildCanonicalFrame(reply, actions, labels, out string? skipReason);
         if (!frame.IsDecision || !frame.RowToCanonical.TryGetValue(chosenRow, out int canonIdx))
         {
+            string reason = skipReason ?? $"row-unmapped({chosenRow})";
+            Log.Info($"[Fit] skip-step kind={kindCode} floor={floor} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" reason={reason}");
             return false;
         }
         CanonicalOption chosen = frame.Options[canonIdx];
@@ -1083,7 +1169,11 @@ public sealed class FitTracker
             }
 
             Verb chosenVerb = chosenRow >= 0 && chosenRow < actions.Count ? actions[chosenRow].Verb : (Verb)(-1);
-            CardSelectStep? step = TryBuildCardSelectStep(chosenRow, pickedBeforeCount, reply, actions, labels, replySerial);
+            CardSelectStep? step = TryBuildCardSelectStep(chosenRow, pickedBeforeCount, reply, actions, labels, out string? stepSkipReason, replySerial);
+            if (step == null && reply != null && chosenRow >= 0)
+            {
+                Log.Info($"[Fit] card-select step-skip floor={floor} verb={chosenVerb} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" reason={stepSkipReason ?? "unknown"}");
+            }
 
             if (promptIsOpen)
             {
@@ -1107,10 +1197,12 @@ public sealed class FitTracker
                 if (byAi)
                 {
                     session.TaintedByAi = true;
+                    Log.Info($"[Fit] card-select open-taint-ai key={session.Key} seq={session.Seq} verb={chosenVerb}");
                     return;
                 }
                 if (session.TaintedByAi)
                 {
+                    Log.Info($"[Fit] card-select open-skip-tainted key={session.Key} verb={chosenVerb}");
                     return;
                 }
 
@@ -1137,6 +1229,7 @@ public sealed class FitTracker
                 {
                     session.TerminalStep = null;
                 }
+                Log.Info($"[Fit] card-select open-step key={session.Key} seq={session.Seq} verb={chosenVerb} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" before={pickedBeforeCount} netPicks={session.NetPicks.Count} step={(step == null ? "null" : (step.IsPending ? $"pending#{step.ReplySerial}" : $"ok({step.Score:0.000})"))}");
                 return;
             }
 
@@ -1160,16 +1253,19 @@ public sealed class FitTracker
             {
                 // Player cancelled out of a cancelable sub-selection (e.g. Rest -> Smith -> Cancel back to Rest):
                 // discard both the tentative parent click and the child cancel so weights/fit stay untouched.
+                Log.Info($"[Fit] card-select cancel-back-to-parent floor={floor} verb={chosenVerb} parentKind={pendingParent.KindCode} parentSeq={pendingParent.Seq}");
                 return;
             }
 
             if (pendingParent != null)
             {
+                Log.Info($"[Fit] card-select commit-parent floor={floor} parentKind={pendingParent.KindCode} parentSeq={pendingParent.Seq}");
                 CommitStagedStepLocked(pendingParent);
             }
 
             if (byAi || (session != null && session.TaintedByAi))
             {
+                Log.Info($"[Fit] card-select close-skip-ai floor={floor} byAi={byAi} tainted={session?.TaintedByAi ?? false} verb={chosenVerb}");
                 return;
             }
 
@@ -1181,9 +1277,10 @@ public sealed class FitTracker
                     if (step.IsPending)
                     {
                         string key = NextKeyLocked(domain, nameof(DecisionKind.CardSelect), floor);
+                        long seq = ++_seq;
                         EnqueuePendingReplyLocked(new PendingReplyEntry
                         {
-                            Seq = ++_seq,
+                            Seq = seq,
                             Key = key,
                             Serial = step.ReplySerial,
                             Domain = domain,
@@ -1194,6 +1291,7 @@ public sealed class FitTracker
                             Actions = step.Actions!,
                             Labels = step.Labels!,
                         });
+                        Log.Info($"[Fit] card-select instant-pending key={key} serial={step.ReplySerial} seq={seq} floor={floor} verb={chosenVerb} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\"");
                     }
                     else
                     {
@@ -1201,6 +1299,10 @@ public sealed class FitTracker
                         string key = NextKeyLocked(domain, nameof(DecisionKind.CardSelect), floor);
                         PutEntryLocked(key, domain, step.Score, weight, floor, kindLabel, step.ChosenLabel, step.ChosenProb, step.TopLabel, step.TopProb, ++_seq);
                     }
+                }
+                else
+                {
+                    Log.Info($"[Fit] card-select instant-skip floor={floor} verb={chosenVerb} row={chosenRow} label=\"{SafeLabel(labels, chosenRow)}\" hasReply={reply != null} serial={replySerial}");
                 }
                 return;
             }
@@ -1245,6 +1347,7 @@ public sealed class FitTracker
                 session.NetPicks.Clear();
             }
 
+            Log.Info($"[Fit] card-select close-commit key={session.Key} seq={session.Seq} verb={chosenVerb} netPicks={session.NetPicks.Count} hasTerminal={session.TerminalStep != null}");
             CommitCardSelectLocked(session);
         }
     }
@@ -1270,7 +1373,12 @@ public sealed class FitTracker
             {
                 if (pendingParent != null && finalCards != null && finalCards.Count > 0)
                 {
+                    Log.Info($"[Fit] card-select finalize-orphan-parent seq={pendingParent.Seq} kind={pendingParent.KindCode} finalCards={finalCards.Count}");
                     CommitStagedStepLocked(pendingParent);
+                }
+                else if (pendingParent != null)
+                {
+                    Log.Info($"[Fit] card-select discard-orphan-parent seq={pendingParent.Seq} kind={pendingParent.KindCode} finalCards={finalCards?.Count ?? -1}");
                 }
                 return;
             }
@@ -1279,15 +1387,18 @@ public sealed class FitTracker
             if (pendingParent != null && (finalCards == null || finalCards.Count == 0))
             {
                 // Closed without selecting any card: cancel back to parent screen, discard both.
+                Log.Info($"[Fit] card-select finalize-cancel-parent key={session.Key} parentKind={pendingParent.KindCode} finalCards={finalCards?.Count ?? -1}");
                 return;
             }
             if (pendingParent != null)
             {
+                Log.Info($"[Fit] card-select finalize-commit-parent key={session.Key} parentKind={pendingParent.KindCode}");
                 CommitStagedStepLocked(pendingParent);
             }
 
             if (session.TaintedByAi)
             {
+                Log.Info($"[Fit] card-select finalize-skip-ai key={session.Key}");
                 return;
             }
             if (finalLabels != null && finalLabels.Count > 0)
@@ -1303,6 +1414,7 @@ public sealed class FitTracker
                 SyncNetPicks(session, finalCards, Verb.ConfirmSelection, null);
             }
             session.Seq = ++_seq;
+            Log.Info($"[Fit] card-select finalize-commit key={session.Key} seq={session.Seq} finalCards={finalCards?.Count ?? -1} netPicks={session.NetPicks.Count}");
             CommitCardSelectLocked(session);
         }
     }
@@ -1313,16 +1425,20 @@ public sealed class FitTracker
         JsonObject? reply,
         IReadOnlyList<LegalAction> actions,
         IReadOnlyList<string> labels,
+        out string? skipReason,
         long replySerial = 0)
     {
+        skipReason = null;
         if (chosenRow < 0 || chosenRow >= actions.Count)
         {
+            skipReason = $"invalid-row({chosenRow}/{actions.Count})";
             return null;
         }
         if (reply == null)
         {
             if (replySerial <= 0)
             {
+                skipReason = "no-reply-no-serial";
                 return null;
             }
             return new CardSelectStep
@@ -1335,9 +1451,10 @@ public sealed class FitTracker
                 PickedCountBefore = pickedBeforeCount,
             };
         }
-        CanonicalFrame frame = BuildCanonicalFrame(reply, actions, labels);
+        CanonicalFrame frame = BuildCanonicalFrame(reply, actions, labels, out skipReason);
         if (!frame.IsDecision || !frame.RowToCanonical.TryGetValue(chosenRow, out int canonIdx))
         {
+            skipReason ??= $"row-unmapped({chosenRow})";
             return null;
         }
         CanonicalOption chosen = frame.Options[canonIdx];
@@ -1422,9 +1539,12 @@ public sealed class FitTracker
             {
                 if (_pendingCardSelectCommits.Count >= 32)
                 {
+                    CardSelectSession dropped = _pendingCardSelectCommits[0];
                     _pendingCardSelectCommits.RemoveAt(0);
+                    Log.Warn($"[Fit] card-select pending-queue overflow, dropped key={dropped.Key}");
                 }
                 _pendingCardSelectCommits.Add(session);
+                Log.Info($"[Fit] card-select defer-commit key={session.Key} seq={session.Seq} waitingPendingSteps");
             }
             return;
         }
@@ -1444,6 +1564,7 @@ public sealed class FitTracker
         }
         if (steps.Count == 0)
         {
+            Log.Info($"[Fit] card-select skip-empty key={session.Key} seq={session.Seq} netPicks={session.NetPicks.Count} hasTerminal={session.TerminalStep != null}");
             return;
         }
 
@@ -1465,6 +1586,7 @@ public sealed class FitTracker
         }
         if (wSum <= 1e-12)
         {
+            Log.Info($"[Fit] card-select skip-zero-weight key={session.Key} seq={session.Seq} steps={steps.Count}");
             return;
         }
 
@@ -1595,7 +1717,29 @@ public sealed class FitTracker
             }
         }
         _entries[key] = entry;
+        Log.Info($"[Fit] score key={key} seq={seq} domain={domain} f={floor} kind={kind} chosen=\"{entry.Chosen}\"({entry.ChosenProb * 100:0.0}%) top=\"{entry.Top}\"({entry.TopProb * 100:0.0}%) s={entry.Score:0.000} w={entry.Weight:0.000} | {FormatSummaryLocked()}");
     }
+
+    private string FormatSummaryLocked()
+    {
+        double? combat = ComputeDomainRateLocked(FitDomain.Combat);
+        double? macro = ComputeDomainRateLocked(FitDomain.Macro);
+        double? total = (combat.HasValue && macro.HasValue) ? 0.5 * combat.Value + 0.5 * macro.Value : (combat ?? macro);
+        int cCount = 0;
+        int mCount = 0;
+        foreach (Entry e in _entries.Values)
+        {
+            if (e.Domain == FitDomain.Combat) cCount++;
+            else mCount++;
+        }
+        string totalStr = total.HasValue ? $"{total.Value * 100:0.0}%" : "--";
+        string cStr = combat.HasValue ? $"{combat.Value * 100:0.0}%/{cCount}" : "--/0";
+        string mStr = macro.HasValue ? $"{macro.Value * 100:0.0}%/{mCount}" : "--/0";
+        return $"total={totalStr}({cCount + mCount}) combat={cStr} macro={mStr}";
+    }
+
+    private static string SafeLabel(IReadOnlyList<string>? labels, int row) =>
+        labels != null && row >= 0 && row < labels.Count ? labels[row] : ("#" + row);
 
     /// <summary>
     /// Attaches an arrived inference reply to any staged, pending single-step, or CardSelect decision recorded while
@@ -1613,16 +1757,19 @@ public sealed class FitTracker
             if (_pendingParent != null && _pendingParent.Reply == null && _pendingParent.ReplySerial == serial)
             {
                 _pendingParent.Reply = reply;
+                Log.Info($"[Fit] reply-attached->parent serial={serial} seq={_pendingParent.Seq} kind={_pendingParent.KindCode}");
             }
             if (_pendingProceed != null && _pendingProceed.Reply == null && _pendingProceed.ReplySerial == serial)
             {
                 _pendingProceed.Reply = reply;
+                Log.Info($"[Fit] reply-attached->proceed serial={serial} seq={_pendingProceed.Seq} kind={_pendingProceed.KindCode}");
             }
             for (int i = 0; i < _deferredRewardSkips.Count; i++)
             {
                 if (_deferredRewardSkips[i].Reply == null && _deferredRewardSkips[i].ReplySerial == serial)
                 {
                     _deferredRewardSkips[i].Reply = reply;
+                    Log.Info($"[Fit] reply-attached->reward-skip serial={serial} seq={_deferredRewardSkips[i].Seq}");
                 }
             }
 
@@ -1637,6 +1784,7 @@ public sealed class FitTracker
                 if (!SessionHasPendingStepsLocked(s))
                 {
                     _pendingCardSelectCommits.RemoveAt(i);
+                    Log.Info($"[Fit] pending-card-select ready serial={serial} key={s.Key}");
                     CommitCardSelectLocked(s);
                     changed = true;
                 }
@@ -1644,7 +1792,7 @@ public sealed class FitTracker
 
             if (_pendingReplies.Remove(serial, out PendingReplyEntry? pending))
             {
-                CanonicalFrame frame = BuildCanonicalFrame(reply, pending.Actions, pending.Labels);
+                CanonicalFrame frame = BuildCanonicalFrame(reply, pending.Actions, pending.Labels, out string? skipReason);
                 if (frame.IsDecision && frame.RowToCanonical.TryGetValue(pending.ChosenRow, out int canonIdx))
                 {
                     CanonicalOption chosen = frame.Options[canonIdx];
@@ -1652,6 +1800,11 @@ public sealed class FitTracker
                     double weight = ApplyStrategicWeight(pending.Domain, pending.KindCode, frame.Weight);
                     PutEntryLocked(pending.Key, pending.Domain, score, weight, pending.Floor, pending.KindLabel, chosen.Label, chosen.Prob, frame.TopLabel, frame.TopProb, pending.Seq > 0 ? pending.Seq : ++_seq);
                     changed = true;
+                }
+                else
+                {
+                    string reason = skipReason ?? $"row-unmapped({pending.ChosenRow})";
+                    Log.Info($"[Fit] pending-step skip key={pending.Key} serial={serial} kind={pending.KindCode} f={pending.Floor} row={pending.ChosenRow} label=\"{SafeLabel(pending.Labels, pending.ChosenRow)}\" reason={reason}");
                 }
             }
         }
@@ -1667,27 +1820,31 @@ public sealed class FitTracker
         bool changed = false;
         lock (_lock)
         {
-            _pendingReplies.Remove(serial);
-            if (_pendingParent != null && _pendingParent.ReplySerial == serial) _pendingParent.ReplySerial = 0;
-            if (_pendingProceed != null && _pendingProceed.ReplySerial == serial) _pendingProceed.ReplySerial = 0;
+            bool hit = _pendingReplies.Remove(serial);
+            if (_pendingParent != null && _pendingParent.ReplySerial == serial) { _pendingParent.ReplySerial = 0; hit = true; }
+            if (_pendingProceed != null && _pendingProceed.ReplySerial == serial) { _pendingProceed.ReplySerial = 0; hit = true; }
             for (int i = 0; i < _deferredRewardSkips.Count; i++)
             {
-                if (_deferredRewardSkips[i].ReplySerial == serial) _deferredRewardSkips[i].ReplySerial = 0;
+                if (_deferredRewardSkips[i].ReplySerial == serial) { _deferredRewardSkips[i].ReplySerial = 0; hit = true; }
             }
             if (_cardSelect != null)
             {
-                DropSessionPendingSerialLocked(_cardSelect, serial);
+                if (DropSessionPendingSerialLocked(_cardSelect, serial)) hit = true;
             }
             for (int i = _pendingCardSelectCommits.Count - 1; i >= 0; i--)
             {
                 CardSelectSession s = _pendingCardSelectCommits[i];
-                DropSessionPendingSerialLocked(s, serial);
+                if (DropSessionPendingSerialLocked(s, serial)) hit = true;
                 if (!SessionHasPendingStepsLocked(s))
                 {
                     _pendingCardSelectCommits.RemoveAt(i);
                     CommitCardSelectLocked(s);
                     changed = true;
                 }
+            }
+            if (hit)
+            {
+                Log.Info($"[Fit] drop-pending-reply serial={serial} changed={changed}");
             }
         }
         return changed;
@@ -1701,6 +1858,12 @@ public sealed class FitTracker
     {
         lock (_lock)
         {
+            int pendingCount = _pendingReplies.Count;
+            int selectCount = _pendingCardSelectCommits.Count;
+            if (pendingCount > 0 || selectCount > 0 || (_pendingParent?.Reply == null && _pendingParent?.ReplySerial > 0) || (_pendingProceed?.Reply == null && _pendingProceed?.ReplySerial > 0) || _deferredRewardSkips.Count > 0)
+            {
+                Log.Info($"[Fit] flush-abandoned-pending replies={pendingCount} cardSelectCommits={selectCount} rewardSkips={_deferredRewardSkips.Count}");
+            }
             _pendingReplies.Clear();
             _pendingReplyOrder.Clear();
             if (_pendingParent != null && _pendingParent.Reply == null) _pendingParent.ReplySerial = 0;
@@ -1728,7 +1891,10 @@ public sealed class FitTracker
         while (_pendingReplies.Count >= MaxPendingReplies && _pendingReplyOrder.Count > 0)
         {
             long old = _pendingReplyOrder.Dequeue();
-            _pendingReplies.Remove(old);
+            if (_pendingReplies.Remove(old))
+            {
+                Log.Warn($"[Fit] pending-reply queue overflow (max={MaxPendingReplies}), dropped serial={old}");
+            }
         }
         _pendingReplies[entry.Serial] = entry;
         _pendingReplyOrder.Enqueue(entry.Serial);
@@ -1762,17 +1928,21 @@ public sealed class FitTracker
     private static void ApplyReplyToCardSelectStepLocked(CardSelectStep step, JsonObject reply)
     {
         step.IsPending = false;
-        if (step.Actions == null || step.Labels == null)
+        long serial = step.ReplySerial;
+        IReadOnlyList<string>? labels = step.Labels;
+        if (step.Actions == null || labels == null)
         {
             step.Weight = 0.0;
+            Log.Info($"[Fit] card-select pending-step-skip serial={serial} row={step.ChosenRow} reason=missing-actions");
             return;
         }
-        CardSelectStep? resolved = TryBuildCardSelectStep(step.ChosenRow, step.PickedCountBefore, reply, step.Actions, step.Labels);
+        CardSelectStep? resolved = TryBuildCardSelectStep(step.ChosenRow, step.PickedCountBefore, reply, step.Actions, labels, out string? skipReason);
         step.Actions = null;
         step.Labels = null;
         if (resolved == null)
         {
             step.Weight = 0.0;
+            Log.Info($"[Fit] card-select pending-step-skip serial={serial} row={step.ChosenRow} label=\"{SafeLabel(labels, step.ChosenRow)}\" reason={skipReason ?? "unknown"}");
             return;
         }
         step.Score = resolved.Score;
@@ -1781,10 +1951,12 @@ public sealed class FitTracker
         step.ChosenProb = resolved.ChosenProb;
         step.TopLabel = resolved.TopLabel;
         step.TopProb = resolved.TopProb;
+        Log.Info($"[Fit] card-select pending-step-ok serial={serial} label=\"{resolved.ChosenLabel}\" s={resolved.Score:0.000} w={resolved.Weight:0.000}");
     }
 
-    private static void DropSessionPendingSerialLocked(CardSelectSession session, long serial)
+    private static bool DropSessionPendingSerialLocked(CardSelectSession session, long serial)
     {
+        bool hit = false;
         for (int i = 0; i < session.NetPicks.Count; i++)
         {
             CardSelectStep? s = session.NetPicks[i].Step;
@@ -1794,6 +1966,7 @@ public sealed class FitTracker
                 s.Weight = 0.0;
                 s.Actions = null;
                 s.Labels = null;
+                hit = true;
             }
         }
         if (session.TerminalStep != null && session.TerminalStep.IsPending && session.TerminalStep.ReplySerial == serial)
@@ -1802,7 +1975,9 @@ public sealed class FitTracker
             session.TerminalStep.Weight = 0.0;
             session.TerminalStep.Actions = null;
             session.TerminalStep.Labels = null;
+            hit = true;
         }
+        return hit;
     }
 
     private static void DropAllSessionPendingLocked(CardSelectSession session)
@@ -1853,8 +2028,11 @@ public sealed class FitTracker
         return false;
     }
 
-    private void PruneAfterSeqLocked(long watermarkSeq, int floor)
+    private (int entries, int pending, int select) PruneAfterSeqLocked(long watermarkSeq, int floor)
     {
+        int pe = 0;
+        int pp = 0;
+        int ps = 0;
         List<string>? dead = null;
         foreach (KeyValuePair<string, Entry> kv in _entries)
         {
@@ -1865,6 +2043,7 @@ public sealed class FitTracker
         }
         if (dead != null)
         {
+            pe = dead.Count;
             for (int i = 0; i < dead.Count; i++)
             {
                 _entries.Remove(dead[i]);
@@ -1881,6 +2060,7 @@ public sealed class FitTracker
         }
         if (deadPending != null)
         {
+            pp = deadPending.Count;
             for (int i = 0; i < deadPending.Count; i++)
             {
                 _pendingReplies.Remove(deadPending[i]);
@@ -1891,6 +2071,7 @@ public sealed class FitTracker
             if (_pendingCardSelectCommits[i].Seq > watermarkSeq || _pendingCardSelectCommits[i].Floor > floor)
             {
                 _pendingCardSelectCommits.RemoveAt(i);
+                ps++;
             }
         }
         List<SaveCheckpointKey>? deadCps = null;
@@ -1927,10 +2108,14 @@ public sealed class FitTracker
         {
             _seq = watermarkSeq;
         }
+        return (pe, pp, ps);
     }
 
-    private void PruneAtOrAboveFloorLocked(int floor, bool preserveCombatAtFloor = false)
+    private (int entries, int pending, int select) PruneAtOrAboveFloorLocked(int floor, bool preserveCombatAtFloor = false)
     {
+        int pe = 0;
+        int pp = 0;
+        int ps = 0;
         bool ShouldPrune(int entryFloor, FitDomain domain) =>
             preserveCombatAtFloor
                 ? (entryFloor > floor || (entryFloor == floor && domain != FitDomain.Combat))
@@ -1946,6 +2131,7 @@ public sealed class FitTracker
         }
         if (dead != null)
         {
+            pe = dead.Count;
             for (int i = 0; i < dead.Count; i++)
             {
                 _entries.Remove(dead[i]);
@@ -1962,6 +2148,7 @@ public sealed class FitTracker
         }
         if (deadPending != null)
         {
+            pp = deadPending.Count;
             for (int i = 0; i < deadPending.Count; i++)
             {
                 _pendingReplies.Remove(deadPending[i]);
@@ -1972,6 +2159,7 @@ public sealed class FitTracker
             if (ShouldPrune(_pendingCardSelectCommits[i].Floor, _pendingCardSelectCommits[i].Domain))
             {
                 _pendingCardSelectCommits.RemoveAt(i);
+                ps++;
             }
         }
         List<SaveCheckpointKey>? deadCps = null;
@@ -2004,6 +2192,7 @@ public sealed class FitTracker
                 _floorSeq.Remove(deadFloors[i]);
             }
         }
+        return (pe, pp, ps);
     }
 
     private void ClearLocked()
