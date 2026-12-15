@@ -1,9 +1,9 @@
 {
   "id": "SpireAdvisorPlus",
   "name": "SpireAdvisor Plus — AI Advisor & Auto-Play",
-  "author": "YuuLuo",
-  "description": "Real-time AI decision advisor & watchable auto-play for Slay the Spire 2 (v0.115.0). Bundles the local Python inference server with automatic start/stop on game launch/exit, Top-K highlights, and an in-game settings menu (F11). Read-only by default; never modifies saves or RNG.",
-  "version": "1.0",
+  "author": "YuuLuo & Trick",
+  "description": "An enhanced fork of YuuLuo's SpireAdvisor for Slay the Spire 2 (v0.115.0): real-time AI advisor & watchable auto-play, local Python inference server, Top-K highlights, F11 settings, plus run-history AI weights. Read-only by default; never modifies saves or RNG.",
+  "version": "1.1.0",
   "has_pck": false,
   "has_dll": true,
   "dependencies": [],
