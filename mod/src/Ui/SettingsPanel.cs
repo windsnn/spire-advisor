@@ -372,13 +372,52 @@ public sealed class SettingsPanel : IDisposable
             : "ON: Captures burst inputs & queues in-flight frames for exact fit scoring (default on PC)\nOFF: Classic fixed-interval polling & latest-frame overwrite to avoid backlog (default on mobile)";
 
         // ---- Feature scopes: highlights & takeover can be limited to combat or to everything else ----
-        AddScopeRow(body, zh ? "高亮范围" : "Highlight scope",
-            () => _cfg.HighlightMode,
-            v => { _cfg.HighlightMode = v; NotifyChanged(immediateSave: true); });
+        (string Id, string Zh, string En)[] scopeOpts =
+        {
+            (Config.ScopeAll, "全程", "All"),
+            (Config.ScopeCombat, "战斗", "Combat"),
+            (Config.ScopeOutside, "局外", "Outside"),
+        };
+        HFlowContainer scopeRow = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        scopeRow.AddThemeConstantOverride("h_separation", (int)(8 * _scale));
+        scopeRow.AddThemeConstantOverride("v_separation", (int)(6 * _scale));
+        body.AddChild(scopeRow);
 
-        AddScopeRow(body, zh ? "接管范围" : "Auto-Play scope",
-            () => _cfg.AutoplayMode,
-            v => { _cfg.AutoplayMode = v; NotifyChanged(immediateSave: true); });
+        AddCycleSelector(scopeRow, zh ? "接管范围:" : "Auto-Play scope:", scopeOpts.Length,
+            () =>
+            {
+                string cur = Config.NormalizeScope(_cfg.AutoplayMode);
+                for (int i = 0; i < scopeOpts.Length; i++)
+                {
+                    if (string.Equals(scopeOpts[i].Id, cur, StringComparison.OrdinalIgnoreCase)) return i;
+                }
+                return 0;
+            },
+            idx =>
+            {
+                _cfg.AutoplayMode = scopeOpts[idx].Id;
+                NotifyChanged(immediateSave: true);
+            },
+            idx => zh ? scopeOpts[idx].Zh : scopeOpts[idx].En,
+            compact: true);
+
+        AddCycleSelector(scopeRow, zh ? "高亮范围:" : "Highlight scope:", scopeOpts.Length,
+            () =>
+            {
+                string cur = Config.NormalizeScope(_cfg.HighlightMode);
+                for (int i = 0; i < scopeOpts.Length; i++)
+                {
+                    if (string.Equals(scopeOpts[i].Id, cur, StringComparison.OrdinalIgnoreCase)) return i;
+                }
+                return 0;
+            },
+            idx =>
+            {
+                _cfg.HighlightMode = scopeOpts[idx].Id;
+                NotifyChanged(immediateSave: true);
+            },
+            idx => zh ? scopeOpts[idx].Zh : scopeOpts[idx].En,
+            compact: true);
 
         if (_server != null)
         {
@@ -1104,28 +1143,6 @@ public sealed class SettingsPanel : IDisposable
             RefreshFromConfig();
         };
         _refreshers.Add(Sync);
-    }
-
-    private void AddScopeRow(Control parent, string label, Func<string> getter, Action<string> setter)
-    {
-        bool zh = Labels.Chinese;
-        HFlowContainer row = new HFlowContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
-        row.AddThemeConstantOverride("h_separation", (int)(6 * _scale));
-        row.AddThemeConstantOverride("v_separation", (int)(4 * _scale));
-        parent.AddChild(row);
-
-        Label title = MakeLabel(row, label + ":", 12, Hud.Muted);
-        title.CustomMinimumSize = new Vector2(78 * _scale, 0);
-
-        AddChoicePill(row, zh ? "全程" : "All",
-            () => Config.NormalizeScope(getter()) == Config.ScopeAll,
-            () => setter(Config.ScopeAll));
-        AddChoicePill(row, zh ? "战斗" : "Combat",
-            () => Config.NormalizeScope(getter()) == Config.ScopeCombat,
-            () => setter(Config.ScopeCombat));
-        AddChoicePill(row, zh ? "局外" : "Outside",
-            () => Config.NormalizeScope(getter()) == Config.ScopeOutside,
-            () => setter(Config.ScopeOutside));
     }
 
     private void AddScaleRow(Control parent, string label)
