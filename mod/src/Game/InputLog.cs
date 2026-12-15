@@ -418,6 +418,9 @@ public static class InputLog
         return found;
     }
 
+    /// <summary>The index in <paramref name="actions"/> that one recorded input matches, or -1.</summary>
+    public static int MatchAction(List<LegalAction> actions, InputEvent e) => MatchOne(actions, e);
+
     private static int MatchOne(List<LegalAction> actions, InputEvent e)
     {
         for (int i = 0; i < actions.Count; i++)

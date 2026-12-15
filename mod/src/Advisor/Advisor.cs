@@ -11,12 +11,16 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Actions;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Merchant;
+using MegaCrit.Sts2.Core.Entities.RestSite;
+using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Runs;
 using SpireAdvisor.Decisions;
 using SpireAdvisor.Game;
@@ -137,6 +141,9 @@ public sealed class AdvisorLoop : IDisposable
     private const double ProceedTransitionGraceMs = 2500.0;
     private bool _heldConfirmPopup;
     private bool _askedInCombat;
+    private string _askedEventId = "";
+    private string?[] _askedShopCardTitles = Array.Empty<string?>();
+    private string?[] _askedRestLabels = Array.Empty<string?>();
     private bool _askedRewardOpenPotionSlot;
     private bool _askedRewardHasEctoplasm;
     private JsonObject? _askedReply;
@@ -149,6 +156,9 @@ public sealed class AdvisorLoop : IDisposable
 
     /// <summary>Unified agreement between the player's own choices and the model's policy, accumulated for this run.</summary>
     private readonly FitTracker _fit = new FitTracker();
+
+    /// <summary>Per-floor AI weights persisted for the run-history hover tip.</summary>
+    private readonly RunWeightsStore _weights = new RunWeightsStore();
 
     /// <summary>The current ASK decision with its reply, for assist / auto-play (null otherwise).</summary>
     public Decision? AskDecision { get; private set; }
@@ -501,6 +511,9 @@ public sealed class AdvisorLoop : IDisposable
         _askedReply = null;
         _askedByAi = false;
         _askedRoom = null;
+        _askedEventId = "";
+        _askedShopCardTitles = Array.Empty<string?>();
+        _askedRestLabels = Array.Empty<string?>();
         _askedRewardOpenPotionSlot = false;
         _askedRewardHasEctoplasm = false;
         _askedPickedCards = Array.Empty<CardModel>();
@@ -1225,6 +1238,9 @@ public sealed class AdvisorLoop : IDisposable
         _askedFloor = 0;
         _askedByAi = false;
         _askedInCombat = false;
+        _askedEventId = "";
+        _askedShopCardTitles = Array.Empty<string?>();
+        _askedRestLabels = Array.Empty<string?>();
         _askedRewardOpenPotionSlot = false;
         _askedRewardHasEctoplasm = false;
         _fit.ClearAllPending();
@@ -1699,6 +1715,43 @@ public sealed class AdvisorLoop : IDisposable
             _askedLabels.AddRange(_shownLabels);
             _askedKind = d.Kind;
             _askedInCombat = IsCombatDecision(d);
+            _askedEventId = d.Kind == DecisionKind.Event && d.Context is EventContext eventCtx ? eventCtx.EventId : "";
+            if (d.Kind == DecisionKind.Shop)
+            {
+                _askedShopCardTitles = new string?[d.Actions.Count];
+                for (int si = 0; si < d.Actions.Count; si++)
+                {
+                    LegalAction sa = d.Actions[si];
+                    if (sa.Verb != Verb.ChooseOption || sa.Source.Kind != RefKind.ShopEntry) continue;
+                    _askedShopCardTitles[si] = sa.Source.ShopEntry switch
+                    {
+                        MerchantCardEntry mce when mce.CreationResult != null => Labels.Card(mce.CreationResult.Card),
+                        MerchantRelicEntry mre when mre.Model != null => LabelText(mre.Model.Title),
+                        MerchantPotionEntry mpe when mpe.Model != null => LabelText(mpe.Model.Title),
+                        _ => null,
+                    };
+                }
+            }
+            else
+            {
+                _askedShopCardTitles = Array.Empty<string?>();
+            }
+            if (d.Kind == DecisionKind.Rest)
+            {
+                _askedRestLabels = new string?[d.Actions.Count];
+                for (int ri = 0; ri < d.Actions.Count; ri++)
+                {
+                    LegalAction ra = d.Actions[ri];
+                    if (ra.Verb == Verb.ChooseOption && ra.Source.Kind == RefKind.RestOption)
+                    {
+                        _askedRestLabels[ri] = RestHistoryLabel(ra.Source.RestOption);
+                    }
+                }
+            }
+            else
+            {
+                _askedRestLabels = Array.Empty<string?>();
+            }
             bool hasOpenPotionSlot = false;
             bool hasEctoplasm = false;
             if (d.Kind == DecisionKind.Reward && d.Episode?.Run is RunState rewardRun
@@ -1812,6 +1865,7 @@ public sealed class AdvisorLoop : IDisposable
         int fitAction;
         string matchSrc;
         string evDesc = resolvedCombatEv.HasValue ? InputLog.FormatEvent(resolvedCombatEv.Value) : InputLog.FormatEvents(InputLog.Events);
+        List<SpireAdvisor.Game.InputEvent> resolvedEvents = new(InputLog.Events);
         if (isSelect)
         {
             action = SelectionStep(now);
@@ -1876,6 +1930,7 @@ public sealed class AdvisorLoop : IDisposable
                 _pendingParentToken = null;
             }
             ScoreCardSelection(now, action, byAi, askedSerial);
+            RecordHistoryCardSelect(now);
             if (!_askedSelection!.Prompt.IsOpen && ReferenceEquals(_activeSelectPrompt, _askedSelection.Prompt))
             {
                 _activeSelectPrompt = null;
@@ -1933,12 +1988,44 @@ public sealed class AdvisorLoop : IDisposable
                         _fit.CommitPendingParent(parentToken);
                     }
                 }
+                RecordHistoryCardReward(loggedRow);
+            }
+
+            if (_askedKind == DecisionKind.Event)
+            {
+                RecordHistoryEventChoice(loggedRow);
+            }
+
+            if (_askedKind == DecisionKind.Shop)
+            {
+                RecordHistoryShop(resolvedEvents);
+            }
+
+            if (_askedKind == DecisionKind.Rest)
+            {
+                RecordHistoryRest(loggedRow);
+            }
+
+            if (_askedKind == DecisionKind.Reward)
+            {
+                RecordHistoryReward();
+            }
+
+            if (_askedKind == DecisionKind.Treasure)
+            {
+                RecordHistoryTreasure();
+            }
+
+            if (_askedKind == DecisionKind.Bundle)
+            {
+                RecordHistoryBundle(action);
             }
 
             if (_askedKind == DecisionKind.Map)
             {
                 if (fitAction >= 0 && fitAction < _asked.Count && _asked[fitAction].Verb == Verb.Travel)
                 {
+                    RecordHistoryMap(fitAction);
                     // Irreversible point reached: travelling to the next map node commits any staged Proceed & skipped CardRewards.
                     _fit.CommitPendingProceedAndDeferredSkips();
                 }
@@ -2397,6 +2484,13 @@ public sealed class AdvisorLoop : IDisposable
         {
             return;
         }
+        // Sync the run-weights file before the roomSettled check: the opening map can be shown while
+        // CurrentRoom is still null, and its travel choice still belongs to floor 1.
+        try
+        {
+            _weights.SyncRun(run.Rng.StringSeed, run.Players[0].Character.Id.Entry);
+        }
+        catch { }
         bool roomSettled = false;
         try
         {
@@ -2414,6 +2508,8 @@ public sealed class AdvisorLoop : IDisposable
 
         // Rolls the potion stash back when a save is loaded, so SL can never hand out a duplicate potion.
         PotionStash.SyncRun(run);
+        // Same for the history weights: a reload drops entries recorded in the abandoned attempt.
+        _weights.SyncRoom(run);
 
         ulong seed = 0;
         try { seed = run.Rng.Seed; } catch { }
@@ -2589,6 +2685,484 @@ public sealed class AdvisorLoop : IDisposable
         return sb.ToString();
     }
 
+    private static Dictionary<int, double> ReplyProbs(JsonObject? reply)
+    {
+        var probs = new Dictionary<int, double>();
+        if (reply?["actions"] is JsonArray acts)
+        {
+            for (int i = 0; i < acts.Count; i++)
+            {
+                if (acts[i] is JsonObject a && a["row"] is JsonValue rv && rv.TryGetValue(out int row))
+                {
+                    probs[row] = Num(a["prob"]) ?? 0.0;
+                }
+            }
+        }
+        return probs;
+    }
+
+    /// <summary>First reply on a floor: its P(win) is the "P(win) after entering this floor" shown in run history.</summary>
+    private void RecordHistoryPwin(JsonObject reply)
+    {
+        try
+        {
+            if (_askedFloor <= 0) return;
+            if (Num(reply["pwin"]) is not double pwin || !double.IsFinite(pwin)) return;
+            _weights.RecordPwin(_askedFloor, pwin);
+        }
+        catch (Exception e)
+        {
+            Log.Warn("history weights pwin failed: " + e.Message);
+        }
+    }
+
+    /// <summary>Map travel: saves the weight of the chosen node (and every candidate) for the floor being entered.</summary>
+    private void RecordHistoryMap(int chosenRow)
+    {
+        try
+        {
+            if (_askedReply == null || chosenRow < 0 || chosenRow >= _asked.Count) return;
+            if (_asked[chosenRow].Verb != Verb.Travel) return;
+            Dictionary<int, double> probs = ReplyProbs(_askedReply);
+            var options = new List<RunWeightsStore.WeightEntry>();
+            for (int i = 0; i < _asked.Count; i++)
+            {
+                if (_asked[i].Verb != Verb.Travel || !probs.TryGetValue(i, out double p)) continue;
+                string optLabel = i < _askedLabels.Count ? _askedLabels[i] : "?";
+                options.Add(new RunWeightsStore.WeightEntry
+                {
+                    Key = optLabel,
+                    Label = optLabel,
+                    Prob = Math.Round(p, 4),
+                });
+            }
+            double chosenProb = probs.TryGetValue(chosenRow, out double cp) ? cp : 0.0;
+            string label = chosenRow < _askedLabels.Count ? _askedLabels[chosenRow] : "?";
+            int targetFloor = _askedFloor + 1;
+            _weights.RecordMap(targetFloor, label, chosenProb, options);
+            Log.Info($"[Weights] map -> floor {targetFloor} chosen=\"{label}\" p={chosenProb:0.000}");
+        }
+        catch (Exception e)
+        {
+            Log.Warn("history weights map failed: " + e.Message);
+        }
+    }
+
+    /// <summary>Card reward: saves every offered card's weight and the skip-all weight; the unified store places each
+    /// after its name in the history tooltip (skip-all as a new tinted row on the side the player used).</summary>
+    private void RecordHistoryCardReward(int chosenRow)
+    {
+        try
+        {
+            if (_askedKind != DecisionKind.CardReward || _askedReply == null || _asked.Count == 0) return;
+            if (chosenRow < 0 || chosenRow >= _asked.Count) return;
+            Dictionary<int, double> probs = ReplyProbs(_askedReply);
+            var offerParts = new List<string>();
+            for (int i = 0; i < _asked.Count; i++)
+            {
+                LegalAction a = _asked[i];
+                if (a.Verb == Verb.PickOfferCard && a.Source.Kind == RefKind.Card && a.Source.Object != null)
+                {
+                    offerParts.Add(a.Source.Card.Id.Entry);
+                }
+            }
+            string offerKey = string.Join(",", offerParts);
+            bool skipped = false;
+            LegalAction chosenAction = _asked[chosenRow];
+            if (chosenAction.Verb == Verb.Skip)
+            {
+                skipped = true;
+            }
+            else if (chosenAction.Verb == Verb.ChooseOption && chosenAction.Source.Kind == RefKind.CardRewardAlt)
+            {
+                try { skipped = string.Equals(chosenAction.Source.CardRewardAlt?.OptionId, "Skip", StringComparison.OrdinalIgnoreCase); } catch { }
+            }
+
+            var entries = new List<RunWeightsStore.WeightEntry>();
+            for (int i = 0; i < _asked.Count; i++)
+            {
+                LegalAction a = _asked[i];
+                double p = probs.TryGetValue(i, out double pv) ? pv : 0.0;
+                if (a.Verb == Verb.PickOfferCard && a.Source.Kind == RefKind.Card && a.Source.Object != null)
+                {
+                    string label = Labels.Card(a.Source.Card);
+                    if (string.IsNullOrEmpty(label)) continue;
+                    entries.Add(new RunWeightsStore.WeightEntry
+                    {
+                        Key = $"card_reward:{offerKey}:{label}",
+                        Label = label,
+                        Prob = p,
+                    });
+                }
+                else if (a.Verb == Verb.ChooseOption && a.Source.Kind == RefKind.CardRewardAlt)
+                {
+                    string? optId = null;
+                    try { optId = a.Source.CardRewardAlt?.OptionId; } catch { }
+                    if (string.Equals(optId, "Skip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        entries.Add(new RunWeightsStore.WeightEntry
+                        {
+                            Key = $"card_reward:{offerKey}:skip",
+                            Label = Labels.Chinese ? "全跳" : "Skip all",
+                            Prob = p,
+                            Row = skipped ? "reward" : "skipped",
+                        });
+                    }
+                }
+            }
+            if (entries.Count == 0) return;
+            _weights.RecordEntries(_askedFloor, entries);
+            Log.Info($"[Weights] card reward floor {_askedFloor} entries={entries.Count} skipped={skipped}");
+        }
+        catch (Exception e)
+        {
+            Log.Warn("history weights card reward failed: " + e.Message);
+        }
+    }
+
+    /// <summary>Event: saves every offered option's weight; the unified store writes each after the matching
+    /// "chose / skipped" line (options whose titles carry unmatched variables are skipped).</summary>
+    private void RecordHistoryEventChoice(int chosenRow)
+    {
+        try
+        {
+            if (_askedKind != DecisionKind.Event || _askedReply == null || _asked.Count == 0) return;
+            Dictionary<int, double> probs = ReplyProbs(_askedReply);
+            var raw = new List<(string Label, double Prob)>();
+            for (int i = 0; i < _asked.Count; i++)
+            {
+                LegalAction a = _asked[i];
+                if (a.Verb != Verb.ChooseOption || a.Source.Kind != RefKind.EventOption) continue;
+                EventOption? opt = a.Source.EventOption;
+                if (opt == null) continue;
+                string label = ChoiceTitle(opt);
+                if (string.IsNullOrEmpty(label)) continue;
+                if (label.IndexOf('{') >= 0 || label.IndexOf('}') >= 0) continue;
+                raw.Add((label, probs.TryGetValue(i, out double p) ? p : 0.0));
+            }
+            if (raw.Count == 0) return;
+            string signature = string.Join("|", raw.ConvertAll(r => r.Label));
+            var entries = new List<RunWeightsStore.WeightEntry>(raw.Count);
+            foreach ((string label, double prob) in raw)
+            {
+                entries.Add(new RunWeightsStore.WeightEntry
+                {
+                    Key = $"event:{_askedEventId}:{signature}:{label}",
+                    Label = label,
+                    Prob = prob,
+                });
+            }
+            _weights.RecordEntries(_askedFloor, entries);
+            Log.Info($"[Weights] event \"{_askedEventId}\" floor {_askedFloor} entries={entries.Count}");
+        }
+        catch (Exception e)
+        {
+            Log.Warn("history weights event choice failed: " + e.Message);
+        }
+    }
+
+    /// <summary>Shop: records the weight of every purchase made in this decision tick (purchased cards, relics and
+    /// potions all show up in run history; skipped stock is left without a weight). Multiple quick purchases can
+    /// land in one tick, so every matched purchase event is written, not just the first one.</summary>
+    private void RecordHistoryShop(List<SpireAdvisor.Game.InputEvent> events)
+    {
+        try
+        {
+            if (_askedKind != DecisionKind.Shop || _askedReply == null || events.Count == 0) return;
+            Dictionary<int, double> probs = ReplyProbs(_askedReply);
+            var entries = new List<RunWeightsStore.WeightEntry>();
+            foreach (SpireAdvisor.Game.InputEvent e in events)
+            {
+                if (e.Verb != Verb.ChooseOption) continue;
+                int idx = InputLog.MatchAction(_asked, e);
+                if (idx < 0 || idx >= _asked.Count) continue;
+                if (_asked[idx].Verb != Verb.ChooseOption || _asked[idx].Source.Kind != RefKind.ShopEntry) continue;
+                string? label = idx < _askedShopCardTitles.Length ? _askedShopCardTitles[idx] : null;
+                if (string.IsNullOrEmpty(label)) continue;
+                double prob = probs.TryGetValue(idx, out double p) ? p : 0.0;
+                entries.Add(new RunWeightsStore.WeightEntry
+                {
+                    Key = $"shop:{label}",
+                    Label = label,
+                    Prob = prob,
+                });
+                Log.Info($"[Weights] shop floor {_askedFloor} bought \"{label}\" p={prob:0.000}");
+            }
+            if (entries.Count == 0) return;
+            _weights.RecordEntries(_askedFloor, entries);
+        }
+        catch (Exception e)
+        {
+            Log.Warn("history weights shop failed: " + e.Message);
+        }
+    }
+
+    /// <summary>Reward screen: records the weight of every offered relic / potion / special card reward, so the
+    /// entry shows a weight whether the player took it or left it (the run history lists both).</summary>
+    private void RecordHistoryReward()
+    {
+        try
+        {
+            if (_askedKind != DecisionKind.Reward || _askedReply == null) return;
+            Dictionary<int, double> probs = ReplyProbs(_askedReply);
+            var entries = new List<RunWeightsStore.WeightEntry>();
+            for (int i = 0; i < _asked.Count; i++)
+            {
+                LegalAction a = _asked[i];
+                if (a.Verb != Verb.ChooseOption || a.Source.Kind != RefKind.Reward) continue;
+                string? label = RewardHistoryLabel(a.Source.Reward);
+                if (string.IsNullOrEmpty(label)) continue;
+                entries.Add(new RunWeightsStore.WeightEntry
+                {
+                    Key = $"reward:{label}",
+                    Label = label,
+                    Prob = probs.TryGetValue(i, out double p) ? p : 0.0,
+                });
+            }
+            if (entries.Count == 0) return;
+            _weights.RecordEntries(_askedFloor, entries);
+            Log.Info($"[Weights] reward floor {_askedFloor} entries={entries.Count}");
+        }
+        catch (Exception e)
+        {
+            Log.Warn("history weights reward failed: " + e.Message);
+        }
+    }
+
+    private static string? RewardHistoryLabel(Reward reward)
+    {
+        return reward switch
+        {
+            RelicReward rr when rr.Relic != null => LabelText(rr.Relic.Title),
+            PotionReward pr when pr.Potion != null => LabelText(pr.Potion.Title),
+            SpecialCardReward scr when scr._card != null => Labels.Card(scr._card),
+            _ => null,
+        };
+    }
+
+    /// <summary>Treasure chest: records the weight of every offered relic (the picked one shows up in run history).</summary>
+    private void RecordHistoryTreasure()
+    {
+        try
+        {
+            if (_askedKind != DecisionKind.Treasure || _askedReply == null) return;
+            Dictionary<int, double> probs = ReplyProbs(_askedReply);
+            var entries = new List<RunWeightsStore.WeightEntry>();
+            for (int i = 0; i < _asked.Count; i++)
+            {
+                LegalAction a = _asked[i];
+                if (a.Verb != Verb.ChooseOption || a.Source.Kind != RefKind.TreasureRelic) continue;
+                string label = LabelText(a.Source.Relic.Title);
+                if (string.IsNullOrEmpty(label)) continue;
+                entries.Add(new RunWeightsStore.WeightEntry
+                {
+                    Key = $"treasure:{label}",
+                    Label = label,
+                    Prob = probs.TryGetValue(i, out double p) ? p : 0.0,
+                });
+            }
+            if (entries.Count == 0) return;
+            _weights.RecordEntries(_askedFloor, entries);
+            Log.Info($"[Weights] treasure floor {_askedFloor} entries={entries.Count}");
+        }
+        catch (Exception e)
+        {
+            Log.Warn("history weights treasure failed: " + e.Message);
+        }
+    }
+
+    /// <summary>Card bundle pick (ScrollBoxes relic): every card in the chosen bundle is added to the deck and
+    /// shows up in the history rewards list, so each gets the bundle option's weight.</summary>
+    private void RecordHistoryBundle(int chosenRow)
+    {
+        try
+        {
+            if (_askedKind != DecisionKind.Bundle || _askedReply == null) return;
+            if (chosenRow < 0 || chosenRow >= _asked.Count) return;
+            LegalAction a = _asked[chosenRow];
+            if (a.Verb != Verb.ChooseOption || a.Source.Kind != RefKind.Bundle || a.Source.Object == null) return;
+            IReadOnlyList<CardModel> cards = (IReadOnlyList<CardModel>)a.Source.Object;
+            Dictionary<int, double> probs = ReplyProbs(_askedReply);
+            double prob = probs.TryGetValue(chosenRow, out double p) ? p : 0.0;
+            var entries = new List<RunWeightsStore.WeightEntry>();
+            foreach (CardModel card in cards)
+            {
+                string label = Labels.Card(card);
+                if (string.IsNullOrEmpty(label)) continue;
+                entries.Add(new RunWeightsStore.WeightEntry
+                {
+                    Key = $"bundle:{label}",
+                    Label = label,
+                    Prob = prob,
+                });
+            }
+            if (entries.Count == 0) return;
+            _weights.RecordEntries(_askedFloor, entries);
+            Log.Info($"[Weights] bundle floor {_askedFloor} cards={entries.Count} p={prob:0.000}");
+        }
+        catch (Exception e)
+        {
+            Log.Warn("history weights bundle failed: " + e.Message);
+        }
+    }
+
+    /// <summary>Card selection (rest upgrades, event enchants, removals, transforms and multi-card reward grids):
+    /// records the weight of every card actually picked since the last ask, using the title the run history shows
+    /// for the affected card. Cards only offered and skipped are never written.</summary>
+    private void RecordHistoryCardSelect(ScanResult now)
+    {
+        try
+        {
+            if (_askedKind != DecisionKind.CardSelect || _askedReply == null || _askedSelection == null) return;
+            CardSelectBuilder sel = _askedSelection;
+            if (sel.Prompt.Kind is CardSelectKind.Hand or CardSelectKind.HandDiscard or CardSelectKind.HandUpgrade
+                or CardSelectKind.CombatPile or CardSelectKind.Unknown) return;
+            if (!sel.Prompt.IsOpen && (sel.Prompt.Task == null || !sel.Prompt.Task.IsCompletedSuccessfully)) return;
+
+            List<CardModel>? current;
+            if (now.Selection != null && ReferenceEquals(now.Selection.Prompt, sel.Prompt))
+            {
+                current = new List<CardModel>(now.Selection.Context.Picked);
+            }
+            else
+            {
+                current = ReadSelectionFinal(sel.Prompt);
+            }
+            if (current == null || current.Count <= _askedPickedCards.Length) return;
+
+            // Multiset difference: the cards picked since the last ask (baseline is _askedPickedCards).
+            var baseline = new Dictionary<CardModel, int>(ReferenceEqualityComparer.Instance);
+            foreach (CardModel c in _askedPickedCards)
+            {
+                baseline[c] = baseline.TryGetValue(c, out int n) ? n + 1 : 1;
+            }
+            var newlyPicked = new List<(int Ordinal, CardModel Card)>();
+            foreach (CardModel c in current)
+            {
+                if (baseline.TryGetValue(c, out int n) && n > 0)
+                {
+                    baseline[c] = n - 1;
+                    continue;
+                }
+                int ordinal = sel.OrdinalOf(c);
+                if (ordinal >= 0) newlyPicked.Add((ordinal, c));
+            }
+            if (newlyPicked.Count == 0) return;
+
+            Dictionary<int, double> probs = ReplyProbs(_askedReply);
+            string kind = sel.Prompt.Kind.ToString();
+            var entries = new List<RunWeightsStore.WeightEntry>();
+            foreach ((int ordinal, CardModel card) in newlyPicked)
+            {
+                string label = Labels.Card(card);
+                if (string.IsNullOrEmpty(label)) continue;
+                int row = FindAsked(Verb.SelectCard, ordinal);
+                if (row < 0) continue;
+                double prob = probs.TryGetValue(row, out double p) ? p : 0.0;
+                entries.Add(new RunWeightsStore.WeightEntry
+                {
+                    Key = $"select:{kind}:{label}",
+                    Label = label,
+                    Prob = prob,
+                });
+                Log.Info($"[Weights] card select {kind} floor {_askedFloor} card \"{label}\" p={prob:0.000}");
+            }
+            if (entries.Count > 0)
+            {
+                _weights.RecordEntries(_askedFloor, entries);
+            }
+        }
+        catch (Exception e)
+        {
+            Log.Warn("history weights card select failed: " + e.Message);
+        }
+    }
+
+    /// <summary>Rest site: records the weight of the chosen option, using the same localized title the run history
+    /// shows for that option id.</summary>
+    private void RecordHistoryRest(int chosenRow)
+    {
+        try
+        {
+            if (_askedKind != DecisionKind.Rest || _askedReply == null
+                || chosenRow < 0 || chosenRow >= _asked.Count) return;
+            string? label = chosenRow < _askedRestLabels.Length ? _askedRestLabels[chosenRow] : null;
+            if (string.IsNullOrEmpty(label)) return;
+            Dictionary<int, double> probs = ReplyProbs(_askedReply);
+            double prob = probs.TryGetValue(chosenRow, out double p) ? p : 0.0;
+            _weights.RecordEntries(_askedFloor, new List<RunWeightsStore.WeightEntry>
+            {
+                new RunWeightsStore.WeightEntry
+                {
+                    Key = $"rest:{label}",
+                    Label = label,
+                    Prob = prob,
+                },
+            });
+            Log.Info($"[Weights] rest floor {_askedFloor} choice \"{label}\" p={prob:0.000}");
+        }
+        catch (Exception e)
+        {
+            Log.Warn("history weights rest failed: " + e.Message);
+        }
+    }
+
+    private static string RestHistoryLabel(RestSiteOption opt)
+    {
+        try
+        {
+            return LabelText(new MegaCrit.Sts2.Core.Localization.LocString("rest_site_ui", "OPTION_" + opt.OptionId + ".name"));
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string LabelText(MegaCrit.Sts2.Core.Localization.LocString loc)
+    {
+        try
+        {
+            string? t = loc.GetFormattedText();
+            if (!string.IsNullOrWhiteSpace(t)) return t;
+        }
+        catch
+        {
+            // fall through
+        }
+        try
+        {
+            return loc.GetRawText() ?? "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string ChoiceTitle(EventOption opt)
+    {
+        try
+        {
+            string? title = opt.Title?.GetFormattedText();
+            if (!string.IsNullOrWhiteSpace(title)) return title;
+        }
+        catch
+        {
+            // fall through to the raw text
+        }
+        try
+        {
+            string? raw = opt.Title?.GetRawText();
+            if (!string.IsNullOrWhiteSpace(raw)) return raw;
+        }
+        catch
+        {
+            // ignore
+        }
+        return opt.TextKey ?? "";
+    }
+
     private void DecisionLog(int action)
     {
         JsonObject? reply = _askedReply;
@@ -2723,6 +3297,7 @@ public sealed class AdvisorLoop : IDisposable
             if (_shownState == ScanState.Ask && !_shownMapPeek)
             {
                 _askedReply = reply;
+                RecordHistoryPwin(reply);
             }
             latestUpdated = true;
         }
