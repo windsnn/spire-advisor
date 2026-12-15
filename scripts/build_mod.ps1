@@ -68,6 +68,7 @@ if (-not $NoBuild -and -not $Uninstall) {
         (Join-Path $dist 'server\spire') | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoDir 'mod\bin\Release\net9.0\SpireAdvisorPlus.dll') -Destination $dist
     Copy-Item -LiteralPath $manifest -Destination $dist
+    Copy-Item -LiteralPath (Join-Path $repoDir 'LICENSE') -Destination $dist
 
     # Bundle full v0.115.0/v0.114.0 + v0.113.1 vocab/catalog/removal/localization tables
     foreach ($vf in @('vocab.json', 'catalog.json', 'removal-ratings.json', 'fair-localization-eng.json')) {

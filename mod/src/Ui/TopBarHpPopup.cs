@@ -45,6 +45,16 @@ public sealed class TopBarHpPopup : IDisposable
     private int _lastTrackedMaxHp = -1;
     private bool _hasManualOverride;
     private bool _applyingManualHp;
+
+    // SL rollback: the game restores a save into a brand-new RunState/Creature whose HP already includes manual edits,
+    // so the unmodified baseline is checkpointed per room position (same idea as PotionStash) and restored when that
+    // room is re-entered, keeping ↺ pointed at the pre-edit HP instead of adopting the edited value as the new base.
+    private const int MaxHpCheckpoints = 256;
+    private readonly Dictionary<(int Act, int Visited), int> _hpBaselineCheckpoints = new();
+    private readonly List<(int Act, int Visited)> _hpCheckpointOrder = new();
+    private RunState? _trackedRun;
+    private ulong _trackedSeed;
+    private (int Act, int Visited) _trackedRoomKey = (-1, -1);
     private int _lastRenderedHp = -1;
     private int _lastRenderedMaxHp = -1;
     private string _lastPotionSignature = "";
@@ -209,6 +219,10 @@ public sealed class TopBarHpPopup : IDisposable
             _unmodifiedHp = -1;
             _lastTrackedMaxHp = -1;
             _hasManualOverride = false;
+            ClearHpCheckpoints();
+            _trackedRun = null;
+            _trackedSeed = 0;
+            _trackedRoomKey = (-1, -1);
             if (_layer.Visible)
             {
                 Hide();
@@ -229,6 +243,9 @@ public sealed class TopBarHpPopup : IDisposable
         }
 
         TrackPlayerCreature();
+        RunState? run = null;
+        try { run = RunManager.Instance?.DebugOnlyGetState(); } catch { }
+        SyncHpBaseline(run);
 
         if (_layer.Visible)
         {
@@ -302,6 +319,88 @@ public sealed class TopBarHpPopup : IDisposable
             _unmodifiedHp = creature.CurrentHp;
             _lastTrackedMaxHp = Math.Max(1, creature.MaxHp);
         }
+    }
+
+    /// <summary>
+    /// Keeps the unmodified HP baseline across save/load (SL). A save is written when a room is entered, so the
+    /// baseline captured the first time each room position is seen represents that save; on a reload (a brand-new
+    /// <see cref="RunState"/> for the same seed) it is restored instead of adopting the edited HP the save carries.
+    /// </summary>
+    private void SyncHpBaseline(RunState? run)
+    {
+        if (run == null)
+        {
+            return;
+        }
+        ulong seed;
+        (int Act, int Visited) key;
+        try
+        {
+            seed = run.Rng.Seed;
+            key = (run.CurrentActIndex, run.VisitedMapCoords?.Count ?? 0);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (_trackedRun == null || seed != _trackedSeed)
+        {
+            ClearHpCheckpoints();
+            _trackedSeed = seed;
+            _trackedRun = run;
+            _trackedRoomKey = key;
+            CheckpointHpBaseline(key);
+            return;
+        }
+
+        bool reloaded = !ReferenceEquals(run, _trackedRun);
+        _trackedRun = run;
+        if (reloaded)
+        {
+            _trackedRoomKey = key;
+            if (_hpBaselineCheckpoints.TryGetValue(key, out int baseline) && baseline >= 0)
+            {
+                Creature? creature = GetPlayerCreature();
+                if (creature != null)
+                {
+                    int maxHp = Math.Max(1, creature.MaxHp);
+                    _unmodifiedHp = Math.Clamp(baseline, 0, maxHp);
+                    _lastTrackedMaxHp = maxHp;
+                    _hasManualOverride = creature.CurrentHp != _unmodifiedHp;
+                    _lastRenderedHp = -1;
+                    _lastRenderedMaxHp = -1;
+                }
+            }
+            return;
+        }
+
+        if (!key.Equals(_trackedRoomKey))
+        {
+            _trackedRoomKey = key;
+            CheckpointHpBaseline(key);
+        }
+    }
+
+    private void CheckpointHpBaseline((int Act, int Visited) key)
+    {
+        if (_hpBaselineCheckpoints.ContainsKey(key) || _unmodifiedHp < 0)
+        {
+            return;
+        }
+        _hpBaselineCheckpoints[key] = _unmodifiedHp;
+        _hpCheckpointOrder.Add(key);
+        while (_hpCheckpointOrder.Count > MaxHpCheckpoints)
+        {
+            _hpBaselineCheckpoints.Remove(_hpCheckpointOrder[0]);
+            _hpCheckpointOrder.RemoveAt(0);
+        }
+    }
+
+    private void ClearHpCheckpoints()
+    {
+        _hpBaselineCheckpoints.Clear();
+        _hpCheckpointOrder.Clear();
     }
 
     private void OnCreatureCurrentHpChanged(int oldHp, int newHp)
